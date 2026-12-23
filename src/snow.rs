@@ -1,18 +1,21 @@
 //! The snow itself: flakes, wind and the piles they build. Plain numbers only, so it can be tested without a screen.
 
-use crate::pile::{Pile, Spill, TURNS};
+use crate::pile::{Blade, CELL, Pile, Spill, TURNS};
 use crate::settings::Settings;
-use crate::sprites::{CLUMPS, CRYSTALS, GRID, Rng, Sprite, lerp, make, rgb};
+use crate::sprites::{BITS, CLUMPS, CRYSTALS, GRID, Rng, Sprite, lerp, make, rgb};
 use std::{
-    f32::consts::{PI, TAU},
+    f32::consts::TAU,
     mem::{replace, take},
     ops::Range,
 };
 
 /// Seconds per physics step. The GPU glides flakes between steps, so this does not limit smoothness.
 pub const TICK: f32 = 1.0 / 30.0;
-/// Loose clumps in the air at once. More than this just vanish, so closing twenty windows stays cheap.
-const LOOSE_MAX: usize = 600;
+/// While the cursor plays with the snow or a pile comes down, piles and loose snow move on this many times per step.
+pub const FINE: u32 = 4;
+/// Bits of powder in the air at once, and pieces of piles. Beyond that bits hold more snow each, and pieces get wider.
+const BITS_MAX: usize = 4000;
+const SLABS_MAX: usize = 400;
 /// Windows 11 rounds window corners; snow starts a little further in, where the edge is flat.
 pub const INSET: f32 = 4.0;
 
@@ -68,7 +71,7 @@ pub struct Inst {
     pub half: [f32; 2],
     pub turn: [f32; 2],
     pub color: [u8; 4],
-    /// sprite, hidden behind windows?, width and height in sprite pixels
+    /// Sprite; how many windows are in front of it, plus 128 if it moves on the finer clock; width and height in sprite pixels
     pub tile: [u8; 4],
 }
 
@@ -77,6 +80,8 @@ pub struct WinPile {
     pub pile: Pile,
     rect: Rect,
     vel: [f32; 2],
+    /// Its window's place in the list when it was last seen
+    z: usize,
     /// What went over the left and right end and has not started falling yet
     spill: [Spill; 2],
 }
@@ -102,8 +107,10 @@ pub struct Flake {
     mid: [f32; 2],
     pos: [f32; 2],
     was: [f32; 2],
-    /// Extra push from the mouse or a beat. For loose clumps, their whole velocity.
+    /// Extra push from the mouse or a beat
     push: [f32; 2],
+    /// How fast the wind carries it. It takes a flake a moment to give in to a gust.
+    drift: f32,
     phase: f32,
     turn: [f32; 2],
     landed: bool,
@@ -119,10 +126,6 @@ pub struct Flake {
     color: [u8; 4],
     sprite: u8,
     lane: Lane,
-    // For loose clumps:
-    vol: f32,
-    /// The window it fell off, which it must not land on again
-    skip: isize,
 }
 
 /// Size on screen of one clump pixel, kept whole so clumps stay crisp.
@@ -130,10 +133,15 @@ fn pixel(cfg: &Settings, scale: f32) -> f32 {
     (cfg.px_size * scale).round().max(1.0)
 }
 
-/// How much snow a loose clump usually holds, in square px. Of big pixels it needs a few more, or it has no shape.
-fn lump(cfg: &Settings, scale: f32) -> f32 {
+/// How much snow a loose bit usually holds, in square px.
+fn pinch(cfg: &Settings, scale: f32) -> f32 {
     let px = if on(cfg.pixels) { pixel(cfg, scale) } else { 0.0 };
-    (60.0 * scale * scale).max(10.0 * px * px)
+    (6.0 * scale * scale).max(1.5 * px * px)
+}
+
+/// Speed after something fell for a moment in which it would gain `gain`, if the air lets it fall at `top` at most.
+fn sink(v: f32, gain: f32, top: f32) -> f32 {
+    (v + gain) / (1.0 + gain * v.abs() / (top * top))
 }
 
 fn on(v: f32) -> bool {
@@ -153,6 +161,7 @@ impl Flake {
             pos: [0.0; 2],
             was: [0.0; 2],
             push: [0.0; 2],
+            drift: 0.0,
             phase: rng.f() * TAU,
             turn: [rng.f() * TAU; 2],
             landed: false,
@@ -166,8 +175,6 @@ impl Flake {
             color: [255; 4],
             sprite: 0,
             lane: Lane::Land,
-            vol: 0.0,
-            skip: 0,
         }
     }
 
@@ -268,90 +275,192 @@ impl Flake {
             half: self.half,
             turn: self.turn,
             color: [c[0], c[1], c[2], (c[3] as f32 * alpha) as u8],
-            tile: [self.sprite, !self.in_front() as u8, size[0], size[1]],
+            tile: [self.sprite, if self.in_front() { 0 } else { 127 }, size[0], size[1]],
         }
     }
 }
 
-/// Everything that is flying around loose, and what is needed to throw more.
+/// A bit of loose snow in the air. Many of them make a spray of powder.
+#[derive(Clone, Copy)]
+struct Bit {
+    pos: [f32; 2],
+    was: [f32; 2],
+    vel: [f32; 2],
+    /// Square px of snow in it
+    vol: f32,
+    /// Its personality, from 0 to 1
+    r: f32,
+    from: Origin,
+}
+
+/// Where loose snow comes from.
+#[derive(Clone, Copy, Default)]
+struct Origin {
+    /// The window it fell off, which it must not land on again
+    skip: isize,
+    /// That window's place in the list. The ones before it hide the snow.
+    z: usize,
+}
+
+/// A piece of a pile that came off whole. It keeps its shape, and crumbles bit by bit as it falls.
+struct Slab {
+    /// How high the lower and the upper edge of each column lie above `pos`
+    cols: Vec<[f32; 2]>,
+    /// Its left end, and the line the pile it comes from lay on
+    pos: [f32; 2],
+    was: [f32; 2],
+    vel: [f32; 2],
+    /// Its personality, from 0 to 1
+    r: f32,
+    /// What crumbled off it but is not worth a bit of powder yet
+    crumbs: f32,
+    from: Origin,
+    /// Where it starts in the GPU's list of depths, and its highest point
+    offset: u32,
+    high: f32,
+}
+
+/// What the GPU needs to know to draw one slab.
+pub struct Piece {
+    pub pos: [f32; 2],
+    pub high: f32,
+    pub offset: u32,
+    pub len: u32,
+    pub seed: f32,
+    pub z: usize,
+}
+
+/// Everything that is in the air besides the flakes, and what is needed to throw up more.
 struct Air {
     rng: Rng,
-    loose: Vec<Flake>,
+    bits: Vec<Bit>,
+    slabs: Vec<Slab>,
     sprites: Vec<Sprite>,
     scale: f32,
 }
 
 impl Air {
-    /// Turns `vol` square px of snow into one falling clump.
-    fn throw(&mut self, cfg: &Settings, at: [f32; 2], vel: [f32; 2], vol: f32, skip: isize) {
-        if self.loose.len() >= LOOSE_MAX {
-            return;
+    /// Sends `vol` square px of snow into the air as powder. `each` picks a place and a speed for every bit.
+    fn puff(&mut self, cfg: &Settings, vol: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
+        // The more powder there is already, the more each bit stands for.
+        let one = pinch(cfg, self.scale) * (1.0 + self.bits.len() as f32 / 800.0);
+        let n = (vol / one + self.rng.f()) as usize;
+        let room = BITS_MAX - self.bits.len();
+        let one = if n > room { vol / room.max(1) as f32 } else { one };
+        for _ in 0..n.min(room) {
+            let [pos, vel] = each(&mut self.rng);
+            self.bits.push(Bit { pos, was: pos, vel, vol: one, r: self.rng.f(), from });
         }
-        let mut f = Flake::new(&mut self.rng);
-        if on(cfg.pixels) {
-            // Of a few random clumps, the one whose size fits the snow in it best.
-            let px = pixel(cfg, self.scale);
-            let mut best = (f32::MAX, 0);
-            for _ in 0..10 {
-                let i = (self.rng.f() * self.sprites.len() as f32) as usize;
-                let size: f32 = self.sprites[i].cols.iter().map(|&n| n as f32).sum();
-                let off = (size - vol / (px * px)).abs();
-                if off < best.0 {
-                    best = (off, i);
-                }
-            }
-            f.clump(best.1 as u8, &self.sprites, px);
-            f.turn = [0.0; 2];
-        } else {
-            let size = (vol * 1.4).sqrt().clamp(3.0, 14.0) * self.rng.range(0.7, 1.1);
-            f.sprite = 1;
-            f.half = [size / 2.0; 2];
-            f.foot = size / 2.0;
-            f.color = rgb(cfg.pile_top).map(|c| (c * 255.0) as u8).into_iter().chain([235]).collect::<Vec<_>>().try_into().unwrap();
-        }
-        f.place(at[0], at[1]);
-        f.push = vel;
-        f.lane = Lane::Front;
-        f.vol = vol;
-        f.skip = skip;
-        self.loose.push(f);
     }
 
-    /// Breaks up to `depth` px of snow off some columns and lets it fall. `left` and `base` say where the pile lies.
-    fn crumble(&mut self, cfg: &Settings, pile: &mut Pile, left: f32, base: f32, cols: Range<usize>, depth: f32, vel: [f32; 2], skip: isize) {
-        let wide = ((8.0 * self.scale / pile.cell) as usize).max(cols.len() / 100).max(3);
-        for a in cols.clone().step_by(wide) {
-            let part = a..(a + wide).min(cols.end);
-            let high = part.clone().map(|i| pile.top(i)).fold(0.0, f32::max).min(depth);
-            let vol = pile.take(part.clone(), depth);
-            if vol < 1.0 {
-                continue;
+    /// Blows up to `depth` px of snow off some columns. `left` and `base` say where the pile lies.
+    fn dust(&mut self, cfg: &Settings, pile: &mut Pile, [left, base]: [f32; 2], cols: Range<usize>, depth: f32, vel: [f32; 2], from: Origin) {
+        let (a, wide, high) = (left + cols.start as f32 * pile.cell, cols.len() as f32 * pile.cell, base - pile.top(cols.start));
+        let vol = pile.take(cols, depth);
+        self.puff(cfg, vol, from, |rng| [[a + rng.f() * wide, high - rng.f() * 3.0], [vel[0] * rng.range(0.6, 1.1), vel[1] * rng.range(0.5, 1.2)]]);
+    }
+
+    /// Up to `depth` px of snow come off some columns in whole pieces, moving at `vel`. What is too thin to hold together turns to powder.
+    fn shed(&mut self, cfg: &Settings, pile: &mut Pile, [left, base]: [f32; 2], cols: Range<usize>, depth: f32, vel: [f32; 2], from: Origin) {
+        let mut a = cols.start;
+        while a < cols.end {
+            let room = SLABS_MAX - self.slabs.len();
+            let ahead = a..(a + 8).min(cols.end);
+            let thick = ahead.clone().map(|i| pile.top(i).min(depth)).sum::<f32>() / ahead.len() as f32;
+            // Thin snow breaks into short pieces. They get longer when much comes down at once, and the last one is no sliver.
+            let wide = (thick * self.rng.range(2.4, 5.0)).clamp(12.0 * self.scale, 110.0 * self.scale) * (1.0 + self.slabs.len() as f32 / 120.0) / pile.cell;
+            let b = if room <= 1 || (cols.end - a) as f32 <= wide * 1.4 { cols.end } else { a + wide as usize };
+            let part = pile.lift(a..b, depth);
+            let (high, mut crumbs) = (part.iter().map(|c| c[1]).fold(0.0, f32::max), 0.0);
+            let pos = [left + a as f32 * pile.cell, base];
+            if room == 0 || thick < 2.5 * self.scale {
+                let (vol, n) = (part.iter().map(|c| c[1] - c[0]).sum::<f32>() * pile.cell, part.len() as f32);
+                self.puff(cfg, vol, from, |rng| {
+                    let i = rng.f() * n;
+                    let c = part[i as usize];
+                    [[pos[0] + i * pile.cell, base - lerp(c[0], c[1], rng.f())], [vel[0] + rng.range(-25.0, 25.0), vel[1] * rng.range(0.6, 1.1)]]
+                });
+            } else {
+                let vel = [vel[0] + self.rng.range(-14.0, 14.0) * self.scale, vel[1] * self.rng.range(0.65, 1.05) + self.rng.range(-35.0, 35.0) * self.scale];
+                let mut part = part;
+                // Cracks open where it breaks.
+                for (k, gap) in [0.45, 0.2, 0.07].into_iter().enumerate().take(part.len() / 4) {
+                    for i in [k, part.len() - 1 - k] {
+                        let c = &mut part[i];
+                        let got = (c[1] - c[0]) * gap;
+                        *c = [c[0] + got * 0.4, c[1] - got * 0.6];
+                        crumbs += got * pile.cell;
+                    }
+                }
+                self.slabs.push(Slab { cols: part, pos, was: pos, vel, r: self.rng.f(), crumbs, from, offset: 0, high });
             }
-            let n = (vol / lump(cfg, self.scale)).ceil().min(4.0) as usize;
-            let side = if straight(cfg) { 0.0 } else { 35.0 };
-            // Some lumps are bigger than others, and bigger ones fall faster.
-            let size = [0; 4].map(|_| self.rng.range(0.4, 1.6));
-            let all: f32 = size[..n].iter().sum();
-            for (k, size) in size[..n].iter().enumerate() {
-                let x = left + (a as f32 + self.rng.f() * part.len() as f32) * pile.cell;
-                let y = base - pile.top(a) - high * (k as f32 + self.rng.f()) / n as f32;
-                let v = [vel[0] + self.rng.range(-side, side), vel[1] * self.rng.range(0.6, 1.1) + self.rng.range(-50.0, 10.0)];
-                self.throw(cfg, [x, y], v, vol * size / all, skip);
-            }
+            a = b;
         }
     }
 }
 
+/// The cursor, followed as if on a short spring. The raw position jumps from pixel to pixel and would jerk the snow about.
+#[derive(Default)]
+struct Hand {
+    pos: [f32; 2],
+    vel: [f32; 2],
+}
+
+impl Hand {
+    const SPRING: f32 = 75.0;
+
+    fn follow(&mut self, to: [f32; 2], dt: f32) {
+        let fade = (-Self::SPRING * dt).exp();
+        for i in 0..2 {
+            let off = self.pos[i] - to[i];
+            let c = self.vel[i] + Self::SPRING * off;
+            self.pos[i] = to[i] + (off + c * dt) * fade;
+            self.vel[i] = (self.vel[i] - c * Self::SPRING * dt) * fade;
+        }
+    }
+
+    /// Where the cursor will be when the snow is on the screen, so the snow does not trail behind it.
+    fn ahead(&self, dt: f32) -> [f32; 2] {
+        [0, 1].map(|i| self.pos[i] + self.vel[i] * (2.0 / Self::SPRING + dt))
+    }
+}
+
+/// Goes from 0 to 1 without a jolt at either end.
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
 #[derive(Default)]
 struct Wind {
-    /// Seconds until the next gust, left in this one, and how long it lasts in all
+    /// Everything but the gust, in px/s
+    steady: f32,
+    /// Seconds until the next gust, how long this one has been blowing, and how long it blows at any one place
     next: f32,
-    left: f32,
+    age: f32,
     len: f32,
+    /// How fast it blows at its strongest. Below zero it blows to the left; 0 when there is none.
     power: f32,
+    /// Where the snow starts and ends, from left to right
+    span: [f32; 2],
     side: f32,
     music: f32,
     music_goal: f32,
+}
+
+impl Wind {
+    /// A gust rolls over the screens at this many px/s.
+    const FRONT: f32 = 1100.0;
+
+    /// The gust at `x`, in px/s. It swells and fades there, sooner at the side it comes from.
+    fn gust(&self, x: f32) -> f32 {
+        if self.power == 0.0 {
+            return 0.0;
+        }
+        let way = if self.power > 0.0 { x - self.span[0] } else { self.span[1] - x };
+        let t = (self.age - way.max(0.0) / Self::FRONT) / self.len;
+        self.power * if t < 0.4 { ease(t / 0.4) } else { ease((1.0 - t) / 0.6) }
+    }
 }
 
 pub struct Screen {
@@ -376,6 +485,9 @@ pub struct World {
     time: f64,
     ticks: u32,
     cursor: Option<[f32; 2]>,
+    hand: Hand,
+    /// Seconds for which piles and loose snow still need the finer clock
+    lively: f32,
 }
 
 /// The window pile that a flake whose lowest point moves from `y0` to `y1` at `x` lands on, if any.
@@ -403,20 +515,22 @@ fn hit(wins: &[Win], order: &[usize], piles: &[WinPile], x: f32, [y0, y1]: [f32;
 
 impl World {
     pub fn new(cfg: &Settings, seed: u64, scale: f32) -> World {
-        let air = Air { rng: Rng::new(seed), loose: vec![], sprites: make(cfg, seed), scale };
-        World { screens: vec![], piles: vec![], air, wind: Wind { next: 6.0, side: 1.0, ..Default::default() }, time: 0.0, ticks: 0, cursor: None }
+        let air = Air { rng: Rng::new(seed), bits: vec![], slabs: vec![], sprites: make(cfg, seed), scale };
+        let wind = Wind { next: 6.0, side: 1.0, ..Default::default() };
+        World { screens: vec![], piles: vec![], air, wind, time: 0.0, ticks: 0, cursor: None, hand: Hand::default(), lively: 0.0 }
     }
 
     pub fn sprites(&self) -> &[Sprite] {
         &self.air.sprites
     }
 
-    fn cell(&self, cfg: &Settings) -> f32 {
-        if on(cfg.pixels) { pixel(cfg, self.air.scale) } else { (2.0 * self.air.scale).round() }
+    /// Size on screen of one pixel of pixel snow.
+    pub fn pixel(&self, cfg: &Settings) -> f32 {
+        pixel(cfg, self.air.scale)
     }
 
     /// Replaces the list of monitors. Each is its area and the y its bottom pile rests on.
-    pub fn set_screens(&mut self, cfg: &Settings, areas: &[(Rect, f32)]) {
+    pub fn set_screens(&mut self, areas: &[(Rect, f32)]) {
         let mut old = take(&mut self.screens);
         for &(rect, floor) in areas {
             // A monitor that did not change keeps its snow.
@@ -424,9 +538,10 @@ impl World {
                 self.screens.push(Screen { floor, ..old.swap_remove(i) });
                 continue;
             }
-            let ground = Pile::new(rect.width(), self.cell(cfg), false, self.air.rng.f());
+            let ground = Pile::new(rect.width(), CELL * self.air.scale, false, self.air.rng.f());
             self.screens.push(Screen { rect, floor, ground, wins: vec![], covered: false, hidden: false, flakes: vec![] });
         }
+        self.wind.span = areas.iter().fold([f32::MAX, f32::MIN], |s, (r, _)| [s[0].min(r.l), s[1].max(r.r)]);
     }
 
     /// Takes over changed settings. `seed` picks the set of random clumps. Returns true if the sprites were redrawn.
@@ -434,19 +549,8 @@ impl World {
         if redraw {
             self.air.sprites = make(cfg, seed);
         }
-        let cell = self.cell(cfg);
-        for p in self.piles.iter_mut().filter(|p| p.pile.cell != cell) {
-            p.pile.refit(p.rect.width() - 2.0 * INSET, cell);
-        }
         for s in &mut self.screens {
-            if s.ground.cell != cell {
-                s.ground.refit(s.rect.width(), cell);
-            }
             s.flakes.iter_mut().for_each(|f| f.style(cfg, &self.air.sprites, self.air.scale));
-        }
-        if redraw {
-            // Loose clumps point at sprites that no longer exist.
-            self.air.loose.clear();
         }
         redraw
     }
@@ -463,25 +567,51 @@ impl World {
         all.for_each(Pile::clear);
     }
 
-    /// One physics step. `dropped` tells whether a window that left the list was closed or minimized.
+    /// One physics step for all but the loose snow. `dropped` tells whether a window that left the list was closed or minimized.
+    /// After it, `play` has to run `steps` times.
     pub fn tick(&mut self, cfg: &Settings, wins: &mut [Win], dropped: &dyn Fn(isize) -> bool, cursor: [f32; 2], music: Music) {
         self.time += TICK as f64;
         self.ticks += 1;
         self.follow_windows(cfg, wins, dropped);
-        let (wind, gust) = self.blow(cfg, music);
-        self.lift_snow(cfg, wins, gust);
+        self.blow(cfg, music);
+        self.lift_snow(cfg, wins);
         let old_cursor = self.cursor.replace(cursor).unwrap_or(cursor);
-        if on(cfg.mouse) && on(cfg.mouse_sweep) && old_cursor != cursor {
-            self.sweep(cfg, wins, old_cursor, cursor);
+        if on(cfg.mouse) && on(cfg.mouse_sweep) && self.near_snow(cfg, wins, old_cursor, cursor) {
+            if self.lively <= 0.0 {
+                self.hand = Hand { pos: old_cursor, vel: [0, 1].map(|i| (cursor[i] - old_cursor[i]) / TICK) };
+            }
+            self.lively = self.lively.max(0.5);
         }
-        self.fall(cfg, wins, wind, music.beat, old_cursor, cursor);
-        self.fall_loose(cfg, wins, wind);
-        self.settle(cfg);
+        self.fall(cfg, wins, music.beat, old_cursor, cursor);
+        self.age(cfg);
+    }
+
+    /// How many times `play` has to run before the next `tick`.
+    pub fn steps(&self) -> u32 {
+        if self.lively > 0.0 { FINE } else { 1 }
+    }
+
+    /// Moves the piles and the loose snow on by `dt` seconds.
+    pub fn play(&mut self, cfg: &Settings, wins: &[Win], cursor: [f32; 2], dt: f32) {
+        let plows = self.lively > 0.0 && on(cfg.mouse) && on(cfg.mouse_sweep);
+        // A flick of the mouse goes far in one step, but must not skip any snow.
+        let far = (cursor[0] - self.hand.pos[0]).hypot(cursor[1] - self.hand.pos[1]).max(self.hand.vel[0].hypot(self.hand.vel[1]) * dt);
+        let n = if plows { (far / (cfg.mouse_size * self.air.scale * 0.15)).ceil().clamp(1.0, 8.0) } else { 1.0 };
+        for _ in 0..n as usize {
+            if plows {
+                self.hand.follow(cursor, dt / n);
+                self.sweep(cfg, wins, dt / n);
+            }
+            self.settle(cfg, dt / n);
+        }
+        self.fall_slabs(cfg, wins, dt);
+        self.fall_bits(cfg, wins, dt);
+        self.lively = if self.air.slabs.is_empty() { self.lively - dt } else { self.lively.max(0.3) };
     }
 
     /// Moves each pile with its window, shakes snow loose, and drops the piles of windows that went away.
     fn follow_windows(&mut self, cfg: &Settings, wins: &mut [Win], dropped: &dyn Fn(isize) -> bool) {
-        let cell = self.cell(cfg);
+        let cell = CELL * self.air.scale;
         for w in wins.iter_mut() {
             // Snow needs a visible gap above the window.
             let room = |s: &Screen| w.rect.l < s.rect.r && w.rect.r > s.rect.l && w.rect.t < s.rect.b && w.rect.t - s.rect.t >= 4.0;
@@ -498,26 +628,28 @@ impl World {
             }
             let mut p = self.piles.swap_remove(i);
             let all = 0..p.pile.len();
-            self.air.crumble(cfg, &mut p.pile, p.rect.l + INSET, p.rect.t, all, f32::MAX, p.vel.map(|v| v * 0.4), id);
+            self.air.shed(cfg, &mut p.pile, [p.rect.l + INSET, p.rect.t], all, f32::MAX, p.vel.map(|v| v * 0.4), Origin { skip: id, z: p.z });
         }
-        for w in wins.iter_mut().filter(|w| w.pile.is_some()) {
+        for (z, w) in wins.iter_mut().enumerate().filter(|(_, w)| w.pile.is_some()) {
             let i = self.piles.iter().position(|p| p.id == w.id).unwrap_or_else(|| {
                 let pile = Pile::new(w.rect.width() - 2.0 * INSET, cell, true, self.air.rng.f());
-                self.piles.push(WinPile { id: w.id, pile, rect: w.rect, vel: [0.0; 2], spill: [[0.0; 2]; 2] });
+                self.piles.push(WinPile { id: w.id, pile, rect: w.rect, vel: [0.0; 2], z, spill: [[0.0; 2]; 2] });
                 self.piles.len() - 1
             });
             w.pile = Some(i);
             let p = &mut self.piles[i];
+            p.z = z;
             let old = replace(&mut p.rect, w.rect);
+            let at = [old.l + INSET, old.t];
             if (old.width() - w.rect.width()).abs() > 0.5 {
                 // Resized: snow stays where it was on screen, and what lay over the lost part falls.
-                let (left, had) = (old.l + INSET, p.pile.len());
+                let had = p.pile.len();
                 let len = ((w.rect.width() - 2.0 * INSET) / cell).ceil().max(1.0) as usize;
                 let cut = if (old.r - w.rect.r).abs() < 1.0 { ((w.rect.l - old.l) / cell).round() as isize } else { 0 };
                 let from = (cut.max(0) as usize).min(had);
                 let to = (cut + len as isize).clamp(from as isize, had as isize) as usize;
                 for lost in [0..from, to..had] {
-                    self.air.crumble(cfg, &mut p.pile, left, old.t, lost, f32::MAX, [0.0; 2], w.id);
+                    self.air.shed(cfg, &mut p.pile, at, lost, f32::MAX, [0.0; 2], Origin { skip: w.id, z });
                 }
                 p.pile.reshape(cut, len);
                 p.vel = [0.0; 2];
@@ -530,113 +662,137 @@ impl World {
                 vel = [0.0; 2];
             }
             let before = replace(&mut p.vel, vel);
+            if vel != before && p.pile.high > 1.0 {
+                self.lively = self.lively.max(0.5);
+            }
             p.pile.jolt(vel[0] - before[0], shake, scale);
             // A fast window trails powder.
             let fast = ((vel[0].hypot(vel[1]) / scale - 500.0) / 1500.0).clamp(0.0, 1.0) * shake;
             if fast > 0.0 {
-                let n = fast * p.pile.len() as f32 * cell / (90.0 * scale) + self.air.rng.f();
+                let n = fast * p.pile.len() as f32 * cell / (30.0 * scale) + self.air.rng.f();
                 for _ in 0..n as usize {
                     let i = (self.air.rng.f() * p.pile.len() as f32) as usize;
-                    let part = i..(i + (4.0 * scale / cell) as usize + 1).min(p.pile.len());
                     let v = [vel[0] * self.air.rng.range(0.1, 0.6), vel[1] * 0.3 - self.air.rng.range(20.0, 120.0) * scale];
-                    self.air.crumble(cfg, &mut p.pile, old.l + INSET, old.t, part, (1.5 * scale).max(cell), v, 0);
+                    self.air.dust(cfg, &mut p.pile, at, i..i + 1, 1.5 * scale, v, Origin { skip: 0, z });
                 }
             }
             // When the window drops away or stops on its way up, the top of the pile is left in the air.
             let lift = ((vel[1] - before[1]) / scale * shake - 300.0) / 2000.0;
             if lift > 0.0 {
                 let (all, depth) = (0..p.pile.len(), p.pile.peak() * lift.min(0.5));
-                self.air.crumble(cfg, &mut p.pile, old.l + INSET, old.t, all, depth, [before[0], before[1] * 0.35], 0);
+                self.air.shed(cfg, &mut p.pile, at, all, depth, [before[0], before[1] * 0.35], Origin { skip: 0, z });
             }
         }
     }
 
-    /// Works out the wind for this step. Returns all of it, and the gust alone.
-    fn blow(&mut self, cfg: &Settings, music: Music) -> (f32, f32) {
+    /// Works out the wind for this step.
+    fn blow(&mut self, cfg: &Settings, music: Music) {
         let (w, rng, scale) = (&mut self.wind, &mut self.air.rng, self.air.scale);
         let lean = if cfg.wind != 0.0 { cfg.wind.signum() } else { 1.0 };
-        let mut gust = 0.0;
-        if on(cfg.gusts) {
+        if on(cfg.gusts) && !straight(cfg) {
             // A shorter interval set in the menu takes effect at once.
             w.next = (w.next - TICK).min(cfg.gust_every * 1.5);
-            if w.next <= 0.0 && w.left <= 0.0 {
-                w.len = rng.range(1.6, 4.5);
-                w.left = w.len;
+            if w.next <= 0.0 && w.power == 0.0 {
                 let side = if rng.f() < 0.75 { lean } else { -lean };
-                w.power = cfg.gust_power * rng.range(0.55, 1.0) * side;
-                w.next = w.len + cfg.gust_every * rng.range(0.5, 1.5);
+                (w.age, w.len) = (0.0, rng.range(5.0, 9.0));
+                w.power = cfg.gust_power * rng.range(0.55, 1.0) * side * scale;
+                w.next = cfg.gust_every * rng.range(0.5, 1.5);
             }
         }
-        if w.left > 0.0 {
-            w.left -= TICK;
-            gust = w.power * (PI * (w.left / w.len).max(0.0)).sin().powi(2);
+        if w.power != 0.0 {
+            w.age += TICK;
+            if w.age > w.len + (w.span[1] - w.span[0]) / Wind::FRONT || straight(cfg) {
+                w.power = 0.0;
+            }
         }
         if music.beat && cfg.music_move < 1.5 {
             w.side = if on(cfg.music_move) { lean } else { -w.side };
-            w.music_goal = w.side * (90.0 + 150.0 * music.level) * cfg.music_power / 100.0;
+            // Flakes only give in to part of a wind that turns this often.
+            w.music_goal = w.side * (200.0 + 330.0 * music.level) * cfg.music_power / 100.0;
         }
         w.music_goal *= 0.93;
-        w.music += (w.music_goal - w.music) * 0.3;
-        if straight(cfg) {
-            return (0.0, 0.0);
-        }
+        w.music += (w.music_goal - w.music) * 0.2;
         let storm = if cfg.style as u8 == 4 { 190.0 * lean } else { 0.0 };
-        ((cfg.wind + storm + gust + w.music) * scale, gust * scale)
+        w.steady = if straight(cfg) { 0.0 } else { (cfg.wind + storm + w.music) * scale };
     }
 
-    /// A gust drags loose snow along the piles and picks bits of it up.
-    fn lift_snow(&mut self, cfg: &Settings, wins: &[Win], gust: f32) {
-        let force = (gust.abs() - 60.0) / 300.0 * cfg.gust_blow / 100.0;
-        if force <= 0.0 {
+    /// A gust drags loose snow along the piles and blows powder off them.
+    fn lift_snow(&mut self, cfg: &Settings, wins: &[Win]) {
+        let (wind, scale) = (&self.wind, self.air.scale);
+        if wind.power == 0.0 || cfg.gust_blow == 0.0 {
             return;
         }
-        let windows = wins.iter().filter_map(|w| Some((w.pile?, w.rect.l + INSET, w.rect.t)));
-        let lift = |air: &mut Air, pile: &mut Pile, left: f32, base: f32| {
-            pile.drift(gust * 0.5, force.min(1.0) * 0.25);
-            let n = force * pile.len() as f32 * pile.cell / 350.0;
+        let force = |x: f32| ease((wind.gust(x).abs() / scale - 40.0) / 360.0) * cfg.gust_blow / 100.0;
+        let lift = |air: &mut Air, pile: &mut Pile, at: [f32; 2], z: usize| {
+            pile.drift(|x| [wind.gust(at[0] + x) * 0.5, force(at[0] + x) * 0.3 * scale]);
+            let n = pile.len() as f32 * pile.cell / (45.0 * scale);
             for _ in 0..(n + air.rng.f()) as usize {
                 let i = (air.rng.f() * pile.len() as f32) as usize;
-                if pile.top(i) > 2.0 {
-                    let depth = air.rng.range(1.0, 3.5).max(pile.cell * on(cfg.pixels) as u8 as f32);
-                    let vel = [gust * air.rng.range(0.5, 1.1), air.rng.range(-170.0, -50.0)];
-                    let part = i..(i + (6.0 / pile.cell) as usize + 1).min(pile.len());
-                    air.crumble(cfg, pile, left, base, part, depth, vel, 0);
+                let x = at[0] + i as f32 * pile.cell;
+                if pile.top(i) > 2.0 * scale && air.rng.f() < force(x) * 1.6 {
+                    let vel = [wind.gust(x) * air.rng.range(0.6, 1.1), air.rng.range(-150.0, -20.0) * scale];
+                    air.dust(cfg, pile, at, i..i + 1, 2.5 * scale, vel, Origin { skip: 0, z });
                 }
             }
         };
-        for (i, left, base) in windows {
-            let p = &mut self.piles[i];
-            lift(&mut self.air, &mut p.pile, left, base);
+        for (z, w) in wins.iter().enumerate() {
+            if let Some(i) = w.pile {
+                lift(&mut self.air, &mut self.piles[i].pile, [w.rect.l + INSET, w.rect.t], z);
+            }
         }
         for s in self.screens.iter_mut().filter(|s| !s.hidden) {
-            lift(&mut self.air, &mut s.ground, s.rect.l, s.floor);
+            lift(&mut self.air, &mut s.ground, [s.rect.l, s.floor], 0);
         }
     }
 
-    /// The cursor pushes along the snow it passes through.
-    fn sweep(&mut self, cfg: &Settings, wins: &[Win], from: [f32; 2], to: [f32; 2]) {
-        let reach = cfg.mouse_size * self.air.scale * 0.25;
-        let vel = [0, 1].map(|i| ((to[i] - from[i]) / TICK).clamp(-1500.0, 1500.0));
-        // Small steps, so a fast flick leaves no gaps.
-        let steps = ((to[0] - from[0]).hypot(to[1] - from[1]) / reach).ceil().clamp(1.0, 40.0);
-        for k in 1..=steps as usize {
-            let [x, y] = [0, 1].map(|i| lerp(from[i], to[i], k as f32 / steps));
-            for s in self.screens.iter_mut().filter(|s| !s.hidden && s.rect.has(x, y)) {
-                plow(&mut self.air, cfg, &mut s.ground, s.rect.l, s.floor, [x, y], reach, vel, 0);
-                for (z, &k) in s.wins.iter().enumerate() {
-                    let r = wins[k].rect;
-                    let Some(p) = wins[k].pile.map(|i| &mut self.piles[i]) else { continue };
-                    // A window being dragged takes its snow along with the cursor.
-                    if p.vel == [0.0; 2] && !s.wins[..z].iter().any(|&f| wins[f].rect.has(x, r.t - 1.0)) {
-                        plow(&mut self.air, cfg, &mut p.pile, r.l + INSET, r.t, [x, y], reach, vel, p.id);
-                    }
-                }
+    /// Is the cursor on its way through a pile, or about to be?
+    fn near_snow(&self, cfg: &Settings, wins: &[Win], from: [f32; 2], [x, y]: [f32; 2]) -> bool {
+        let far = cfg.mouse_size * self.air.scale + 2.0 * (x - from[0]).hypot(y - from[1]);
+        let near = |p: &Pile, l: f32, base: f32| {
+            p.high > 0.5 && x > l - far && x < l + p.len() as f32 * p.cell + far && y > base - p.high - far && y < base + far
+        };
+        from != [x, y]
+            && (self.screens.iter().any(|s| !s.hidden && near(&s.ground, s.rect.l, s.floor))
+                || wins.iter().any(|w| w.pile.is_some_and(|i| near(&self.piles[i].pile, w.rect.l + INSET, w.rect.t))))
+    }
+
+    /// The cursor drives the snow along that it passes through.
+    fn sweep(&mut self, cfg: &Settings, wins: &[Win], dt: f32) {
+        let scale = self.air.scale;
+        let (at, vel) = (self.hand.ahead(dt), self.hand.vel);
+        let (size, fast) = (cfg.mouse_size * scale * 0.25, vel[0].hypot(vel[1]));
+        // Faster than this is no stroke through snow but a jump, and at a crawl it leaves the snow alone.
+        if fast < 5.0 || fast > 12_000.0 * scale {
+            return;
+        }
+        let slope = cfg.steep.to_radians().tan().clamp(0.5, 1.5);
+        let Some(s) = self.screens.iter_mut().find(|s| !s.hidden && s.rect.has(at[0], at[1])) else { return };
+        let plow = |air: &mut Air, pile: &mut Pile, left: f32, base: f32, from: Origin| {
+            let up = base - at[1];
+            // Further down it is on the window or the taskbar, busy with other things.
+            if up < 0.0 || up > pile.high + size * 2.0 || at[0] < left - size || at[0] > left + pile.len() as f32 * pile.cell + size {
+                return;
+            }
+            let thrown = pile.plow(&Blade { x: at[0] - left, up, size, vel }, slope, dt);
+            let high = base - pile.at(at[0] - left);
+            air.puff(cfg, thrown, from, |rng| {
+                let (x, along) = (rng.range(-0.9, 1.3) * size * vel[0].signum(), rng.range(0.25, 0.95));
+                [[at[0] + x, high - rng.f() * size * 0.5], [vel[0] * along, vel[1].min(0.0) * 0.5 - rng.range(0.05, 0.3) * fast.min(1800.0 * scale)]]
+            });
+        };
+        plow(&mut self.air, &mut s.ground, s.rect.l, s.floor, Origin::default());
+        for (i, &k) in s.wins.iter().enumerate() {
+            let r = wins[k].rect;
+            let Some(p) = wins[k].pile.map(|i| &mut self.piles[i]) else { continue };
+            // A window being dragged takes its snow along with the cursor.
+            if p.vel == [0.0; 2] && !s.wins[..i].iter().any(|&f| wins[f].rect.has(at[0], r.t - 1.0)) {
+                plow(&mut self.air, &mut p.pile, r.l + INSET, r.t, Origin { skip: 0, z: k });
             }
         }
     }
 
-    fn fall(&mut self, cfg: &Settings, wins: &[Win], wind: f32, beat: bool, from: [f32; 2], cursor: [f32; 2]) {
-        let Air { rng, sprites, scale, .. } = &mut self.air;
+    fn fall(&mut self, cfg: &Settings, wins: &[Win], beat: bool, from: [f32; 2], cursor: [f32; 2]) {
+        let (wind, Air { rng, sprites, scale, .. }) = (&self.wind, &mut self.air);
         let (scale, style, px, straight) = (*scale, cfg.style as u8, on(cfg.pixels), straight(cfg));
         let swirl = cfg.turbulence / 100.0 * 55.0 * scale * if style == 4 { 2.5 } else { 1.0 };
         // Wrapped while still precise; a jump here is invisible because it only shifts the swirl pattern.
@@ -697,7 +853,11 @@ impl World {
                     }
                 }
                 f.push[1] -= hop * f.light;
-                let (air, dx, dy) = if straight { (0.0, 0.0, 0.0) } else { (wind * f.light + swirl * eddy, dx, dy) };
+                // Gusts are weaker close to the ground. Light flakes give in to the wind sooner and go along further.
+                let low = ((f.mid[1] - r.t) / high).clamp(0.0, 1.0);
+                let blows = (wind.steady + wind.gust(f.mid[0]) * (1.0 - 0.45 * low * low)) * f.light;
+                f.drift += (blows - f.drift) * TICK / (1.25 - 0.7 * f.light);
+                let (air, dx, dy) = if straight { (0.0, 0.0, 0.0) } else { (f.drift + swirl * eddy, dx, dy) };
                 f.mid[0] += (air + f.push[0]) * TICK;
                 f.mid[1] += (f.fall * pace + f.push[1]) * TICK;
                 f.push = f.push.map(|v| if v.abs() < 1.0 { 0.0 } else { v * 0.90 });
@@ -743,7 +903,7 @@ impl World {
                     // Below 100% build-up some clumps melt on contact; the ones that stay, stay whole.
                     let n = (build + rng.f()).floor();
                     if n > 0.0 {
-                        pile.stamp(x, &sprites[f.sprite as usize], max * scale);
+                        pile.stamp(x, &sprites[f.sprite as usize], pixel(cfg, scale), max * scale);
                         pile.add(x, wide * n, (n - 1.0) * wide * f.half[1], max * scale);
                     }
                 } else {
@@ -753,87 +913,168 @@ impl World {
         }
     }
 
-    fn fall_loose(&mut self, cfg: &Settings, wins: &[Win], wind: f32) {
-        let scale = self.air.scale;
-        let mut bits = vec![];
-        self.air.loose.retain_mut(|f| {
-            if f.landed {
+    /// Moves the pieces of piles that are coming down. They crumble in the air and sink into the snow they land on.
+    fn fall_slabs(&mut self, cfg: &Settings, wins: &[Win], dt: f32) {
+        let (scale, cell) = (self.air.scale, CELL * self.air.scale);
+        let mut slabs = take(&mut self.air.slabs);
+        slabs.retain_mut(|s| {
+            let n = s.cols.len();
+            let mid = s.pos[0] + n as f32 * cell / 2.0;
+            s.high = s.cols.iter().map(|c| c[1]).fold(0.0, f32::max);
+            let Some(q) = self.screens.iter_mut().find(|q| mid >= q.rect.l && mid < q.rect.r && s.pos[1] - s.high < q.rect.b + 60.0) else {
+                return false;
+            };
+            if q.hidden {
                 return false;
             }
-            f.was = f.pos;
-            // Air holds small bits back more than big lumps.
-            let (gain, top) = (1000.0 * scale * TICK, (240.0 + 130.0 * f.r[0]) * scale + 12.0 * f.vol.sqrt());
-            f.push[1] = (f.push[1] + gain) / (1.0 + gain * f.push[1].abs() / (top * top));
-            f.push[0] += (wind * 0.7 - f.push[0]) * 0.05;
-            f.pos = [0, 1].map(|i| f.pos[i] + f.push[i] * TICK);
-            let (x, y0, y1) = (f.pos[0], f.was[1] + f.foot, f.pos[1] + f.foot);
-            let Some(s) = self.screens.iter_mut().find(|s| x >= s.rect.l && x < s.rect.r && y1 >= s.rect.t - 200.0 && y1 < s.rect.b + 60.0) else {
+            // Without the thin ends
+            let thick = s.cols[n / 4..n - n / 4].iter().map(|c| c[1] - c[0]).sum::<f32>() / (n - n / 4 * 2) as f32;
+            s.was = s.pos;
+            s.vel[1] = sink(s.vel[1], 1500.0 * scale * dt, (400.0 + 90.0 * s.r + 60.0 * (thick / scale).sqrt()) * scale);
+            s.vel[0] += ((self.wind.steady + self.wind.gust(mid)) * 0.3 - s.vel[0]) * dt * 1.5;
+            s.pos = [0, 1].map(|i| s.pos[i] + s.vel[i] * dt);
+
+            // The air wears it down, most of all at its ends and along its lower edge.
+            let wear = (0.12 + s.vel[1].abs() / scale * 0.0007) * (thick + scale) * dt;
+            let ends = (n as f32 * 0.25).min(10.0 * scale / cell);
+            for (i, c) in s.cols.iter_mut().enumerate() {
+                let end = i.min(n - 1 - i) as f32 / ends;
+                let k = i as f32 + s.r * 90.0;
+                let rough = 1.0 + 0.45 * (k * 0.83).sin() + 0.35 * (k * 0.31).sin();
+                let got = (wear * rough * (1.0 + 6.0 * (1.0 - end).max(0.0).powi(2))).min(c[1] - c[0]);
+                *c = [c[0] + got * 0.6, c[1] - got * 0.4];
+                s.crumbs += got * cell;
+            }
+            if s.crumbs > 2.0 * pinch(cfg, scale) {
+                self.air.puff(cfg, take(&mut s.crumbs), s.from, |rng| {
+                    // Half of it comes off the ends.
+                    let t = rng.f() * if rng.f() < 0.5 { 1.0 } else { 0.12 };
+                    let t = if rng.f() < 0.5 { t } else { 0.999 - t };
+                    let c = s.cols[(t * n as f32) as usize];
+                    let at = [s.pos[0] + t * n as f32 * cell, s.pos[1] - lerp(c[0], c[1], rng.f())];
+                    [at, [s.vel[0] + rng.range(-35.0, 35.0) * scale, s.vel[1] * rng.range(0.5, 0.95)]]
+                });
+            }
+
+            if s.vel[1] > 0.0 {
+                let mut landed = 0.0;
+                for (i, c) in s.cols.iter_mut().enumerate().filter(|(_, c)| c[1] > c[0]) {
+                    let x = s.pos[0] + (i as f32 + 0.5) * cell;
+                    let (y0, y1) = (s.was[1] - c[0], s.pos[1] - c[0]);
+                    let (pile, left, base) = match hit(wins, &q.wins, &self.piles, x, [y0, y1], None, s.from.skip) {
+                        Some((p, _)) => {
+                            let p = &mut self.piles[p];
+                            (&mut p.pile, p.rect.l + INSET, p.rect.t)
+                        }
+                        None if y1 >= q.floor - q.ground.at(x - q.rect.l) => (&mut q.ground, q.rect.l, q.floor),
+                        None => continue,
+                    };
+                    // As much of it as has reached the surface goes over into the pile, and is squeezed out to both sides.
+                    let got = (y1 - base + pile.at(x - left)).clamp(0.0, c[1] - c[0]);
+                    c[0] += got;
+                    if base != q.floor || on(cfg.pile_ground) {
+                        let out = (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                        pile.pour(x - left, got * cell * 0.88, s.vel[0] * 0.5 + out * s.vel[1] * 0.15);
+                        landed += got * cell;
+                    }
+                }
+                self.air.puff(cfg, landed * 0.12, s.from, |rng| {
+                    let t = rng.range(-1.0, 1.0);
+                    let x = mid + t * n as f32 * cell / 2.0;
+                    [[x, s.pos[1] - 2.0], [t * rng.range(40.0, 260.0) * scale, -rng.range(40.0, 230.0) * scale]]
+                });
+            }
+            s.cols.iter().any(|c| c[1] - c[0] > 0.3)
+        });
+        self.air.slabs = slabs;
+    }
+
+    /// Moves the powder in the air.
+    fn fall_bits(&mut self, cfg: &Settings, wins: &[Win], dt: f32) {
+        let scale = self.air.scale;
+        self.air.bits.retain_mut(|b| {
+            b.was = b.pos;
+            // Air holds light bits back more than heavy ones.
+            b.vel[1] = sink(b.vel[1], 1100.0 * scale * dt, (170.0 + 230.0 * b.r) * scale);
+            b.vel[0] += ((self.wind.steady + self.wind.gust(b.pos[0])) * 0.8 - b.vel[0]) * (dt * 2.6).min(1.0);
+            b.pos = [0, 1].map(|i| b.pos[i] + b.vel[i] * dt);
+            let (x, y0, y1) = (b.pos[0], b.was[1], b.pos[1]);
+            let Some(s) = self.screens.iter_mut().find(|s| x >= s.rect.l && x < s.rect.r && y1 >= s.rect.t - 300.0 && y1 < s.rect.b + 60.0) else {
                 return false;
             };
             if s.hidden {
                 return false;
             }
-            if f.push[1] <= 0.0 {
+            if b.vel[1] <= 0.0 {
                 return true;
             }
-            let (pile, left, top) = match hit(wins, &s.wins, &self.piles, x, [y0, y1], None, f.skip) {
+            let (pile, left) = match hit(wins, &s.wins, &self.piles, x, [y0, y1], None, b.from.skip) {
                 Some((p, _)) => {
                     let p = &mut self.piles[p];
-                    (&mut p.pile, p.rect.l + INSET, p.rect.t)
+                    (&mut p.pile, p.rect.l + INSET)
                 }
-                None if y1 >= s.floor - s.ground.at(x - s.rect.l) => (&mut s.ground, s.rect.l, s.floor),
-                None => return true,
+                None if y1 < s.floor - s.ground.at(x - s.rect.l) => return true,
+                None if !on(cfg.pile_ground) => return false,
+                None => (&mut s.ground, s.rect.l),
             };
-            f.landed = true;
-            if top == s.floor && !on(cfg.pile_ground) {
-                return true;
-            }
-            // Half of the bigger lumps throw up a bit of snow where they hit.
-            let bit = if f.r[1] < 0.5 && f.vol > 20.0 * scale * scale { 6.0 * scale * scale } else { 0.0 };
-            pile.splash(x - left, f.half[0] * 2.0, f.vol - bit, f.push);
-            if bit > 0.0 {
-                bits.push((bit, [x, top - pile.at(x - left)]));
-            }
-            true
+            // Spread wide: a spray that comes down in one place must not leave a row of bumps.
+            pile.sprinkle(x - left, 14.0 * scale + 2.0 * b.vol.sqrt(), b.vol);
+            false
         });
-        for (vol, at) in bits {
-            let vel = [self.air.rng.range(-90.0, 90.0) * scale, self.air.rng.range(-190.0, -80.0) * scale];
-            self.air.throw(cfg, at, vel, vol, 0);
-        }
     }
 
-    /// Lets all piles slide, pack and melt, and turns what slides off a window into falling lumps.
-    fn settle(&mut self, cfg: &Settings) {
-        let Air { scale, .. } = self.air;
-        let (slope, turn) = (cfg.steep.to_radians().tan(), self.ticks as usize);
-        let melt = cfg.melt / 60.0 * TICK * TURNS as f32 * scale;
+    /// Lets all piles slide, and turns what slides off a window into powder.
+    fn settle(&mut self, cfg: &Settings, dt: f32) {
+        let (scale, slope) = (self.air.scale, cfg.steep.to_radians().tan());
         for p in &mut self.piles {
-            let off = p.pile.step(slope, scale);
-            p.pile.age(turn, cfg.max_window * scale, || melt * self.air.rng.range(0.5, 1.5));
-            for (end, got) in off.into_iter().enumerate() {
+            let over = p.pile.step(dt, slope, scale);
+            if !p.pile.stirred() {
+                continue;
+            }
+            for (end, got) in over.into_iter().enumerate() {
                 let spill = &mut p.spill[end];
                 *spill = [spill[0] + got[0], spill[1] + got[1]];
-                if spill[0] < 0.4 * lump(cfg, scale) {
+                if spill[0] < 2.0 * pinch(cfg, scale) {
                     continue;
                 }
                 let [vol, push] = take(spill);
-                let (speed, n) = (push / vol, (vol / lump(cfg, scale)).ceil().min(8.0));
+                let speed = push / vol;
                 let (edge, out) = if end == 0 { (p.rect.l, -1.0) } else { (p.rect.r, 1.0) };
-                for _ in 0..n as usize {
-                    let rng = &mut self.air.rng;
-                    let at = [edge + out * rng.range(2.0, 4.0 + speed.abs() * TICK), p.rect.t - rng.range(1.0, 6.0)];
-                    let vel = [p.vel[0] + speed * rng.range(0.6, 1.0), p.vel[1] * 0.5];
-                    self.air.throw(cfg, at, vel, vol / n, p.id);
-                }
+                self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z }, |rng| {
+                    let at = [edge + out * rng.range(0.0, 3.0 + speed.abs() * dt), p.rect.t - rng.range(0.0, 7.0) * scale];
+                    [at, [p.vel[0] + speed * rng.range(0.5, 1.0) + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + rng.range(0.0, 60.0) * scale]]
+                });
             }
         }
         for s in &mut self.screens {
-            s.ground.step(slope, scale);
+            s.ground.step(dt, slope, scale);
+        }
+    }
+
+    /// What piles do slowly: pack, melt, and sink back to their limit.
+    fn age(&mut self, cfg: &Settings) {
+        let (scale, turn) = (self.air.scale, self.ticks as usize);
+        let melt = cfg.melt / 60.0 * TICK * TURNS as f32 * scale;
+        for p in &mut self.piles {
+            p.pile.age(turn, cfg.max_window * scale, || melt * self.air.rng.range(0.5, 1.5));
+        }
+        for s in &mut self.screens {
             s.ground.age(turn, cfg.max_ground * scale, || melt * self.air.rng.range(0.5, 1.5));
             if !on(cfg.pile_ground) {
                 // Switched off in the menu: sink away instead of blinking out.
                 s.ground.fade();
             }
+        }
+    }
+
+    /// A step and all that belongs to it, as the main loop runs them. `cursor` tells where the cursor is after so many seconds of it.
+    #[cfg(test)]
+    pub fn whole(&mut self, cfg: &Settings, wins: &mut [Win], dropped: &dyn Fn(isize) -> bool, cursor: &dyn Fn(f32) -> [f32; 2], music: Music) {
+        self.tick(cfg, wins, dropped, cursor(0.0), music);
+        for k in 0..self.steps() {
+            let dt = TICK / self.steps().max(1) as f32;
+            self.play(cfg, wins, cursor(k as f32 * dt), dt);
+            self.depths(&mut vec![]);
         }
     }
 
@@ -845,7 +1086,8 @@ impl World {
     /// Is anything on this screen in motion?
     pub fn busy(&self, i: usize) -> bool {
         let s = &self.screens[i];
-        !self.air.loose.is_empty()
+        !self.air.bits.is_empty()
+            || !self.air.slabs.is_empty()
             || s.flakes.iter().any(|f| !s.covered || f.in_front())
             || s.ground.sliding()
             || self.piles.iter().any(|p| p.pile.sliding())
@@ -859,14 +1101,44 @@ impl World {
         let glint = |f: &Flake| if tw > 0.0 { 1.0 - tw * (0.5 + 0.5 * (self.time as f32 * (2.0 + 4.0 * f.r[1]) + f.r[2] * TAU).sin()) } else { 1.0 };
         out.clear();
         out.extend(s.flakes.iter().filter(shown).map(|f| f.inst(origin, &self.air.sprites, fine, glint(f))));
-        let near = |f: &&Flake| s.rect.has(f.pos[0].clamp(s.rect.l - 20.0, s.rect.r + 20.0), f.pos[1]);
-        out.extend(self.air.loose.iter().filter(near).map(|f| f.inst(origin, &self.air.sprites, fine, 1.0)));
+        let (scale, px, [r, g, b_]) = (self.air.scale, pixel(cfg, self.air.scale), rgb(cfg.pile_top).map(|c| (c * 255.0) as u8));
+        out.extend(self.air.bits.iter().filter(|b| s.rect.has(b.pos[0], b.pos[1])).map(|b| {
+            let local = |p: [f32; 2]| [p[0] - origin[0], p[1] - origin[1]];
+            let (sprite, half, size, alpha) = if fine {
+                // Many small solid ones and a few big faint ones look like powder.
+                let big = b.r * b.r;
+                (0, [lerp(1.7, 4.2, big) * scale; 2], [GRID as u8; 2], lerp(255.0, 90.0, big) as u8)
+            } else {
+                let i = CLUMPS + (b.r * BITS as f32) as usize;
+                let c = &self.air.sprites[i];
+                (i as u8, [(c.w + 2) as f32 * px / 2.0, (c.h + 2) as f32 * px / 2.0], [c.w as u8 + 2, c.h as u8 + 2], 255)
+            };
+            let color = if fine { [r, g, b_, alpha] } else { [255, 255, 255, alpha] };
+            let hides = s.wins.partition_point(|&k| k < b.from.z).min(127) as u8;
+            Inst { from: local(b.was), to: local(b.pos), half, turn: [0.0; 2], color, tile: [sprite, 128 | hides, size[0], size[1]] }
+        }));
     }
 
-    /// Writes the depths of all piles for the GPU and notes where each one starts.
+    /// The pieces of piles that are coming down, `glide` of the way from where they were to where they are.
+    pub fn pieces(&self, glide: f32) -> impl Iterator<Item = Piece> + use<'_> {
+        self.air.slabs.iter().map(move |s| Piece {
+            pos: [0, 1].map(|i| lerp(s.was[i], s.pos[i], glide)),
+            high: s.high,
+            offset: s.offset,
+            len: s.cols.len() as u32,
+            seed: s.r,
+            z: s.from.z,
+        })
+    }
+
+    /// Writes the depths of all piles for the GPU, then the edges of the pieces in the air, and notes where each one starts.
     pub fn depths(&mut self, out: &mut Vec<[f32; 2]>) {
         out.clear();
         self.piles.iter_mut().map(|p| &mut p.pile).chain(self.screens.iter_mut().map(|s| &mut s.ground)).for_each(|p| p.write(out));
+        for s in &mut self.air.slabs {
+            s.offset = out.len() as u32;
+            out.extend_from_slice(&s.cols);
+        }
     }
 }
 
@@ -879,41 +1151,16 @@ fn to_path(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, [f32; 2]) {
     (d, off.map(|v| v / d.max(1.0)))
 }
 
-/// The cursor plows through a pile: snow in its way goes along with it, and fast moves throw some into the air.
-/// Below `base` it is on the window or the taskbar, busy with other things, and leaves the snow alone.
-fn plow(air: &mut Air, cfg: &Settings, pile: &mut Pile, left: f32, base: f32, at: [f32; 2], reach: f32, vel: [f32; 2], skip: isize) {
-    let up = base - at[1];
-    if up < 0.0 || at[0] < left - reach || at[0] > left + pile.len() as f32 * pile.cell + reach {
-        return;
-    }
-    let fly = ((vel[0].hypot(vel[1]) - 300.0) / 4000.0).clamp(0.0, 0.25);
-    let mut gone = 0.0;
-    for i in pile.span(at[0] - reach - left, at[0] + reach - left) {
-        let dx = left + (i as f32 + 0.5) * pile.cell - at[0];
-        let half = (reach * reach - dx * dx).max(0.0).sqrt();
-        let low = (up - half).max(0.0);
-        if pile.top(i) > low {
-            // Along with the cursor, and out of its way when it comes from above.
-            gone += pile.plow(i, low, up + half + 8.0 * air.scale, vel[0] + dx / reach * (60.0 + vel[1].abs() * 0.5), fly);
-        }
-    }
-    let n = (gone / lump(cfg, air.scale)).ceil().min(12.0);
-    for _ in 0..n as usize {
-        let p = [at[0] + air.rng.range(-0.7, 0.9) * reach, at[1] - air.rng.f() * reach];
-        let v = [vel[0] * air.rng.range(0.1, 0.9), vel[1] * 0.3 - air.rng.range(60.0, 280.0) * air.scale];
-        air.throw(cfg, p, v, gone / n, skip);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     const SCREEN: Rect = Rect { l: 0.0, t: 0.0, r: 1200.0, b: 800.0 };
 
     fn world(cfg: &Settings) -> World {
         let mut w = World::new(cfg, 7, 1.0);
-        w.set_screens(cfg, &[(SCREEN, 760.0)]);
+        w.set_screens(&[(SCREEN, 760.0)]);
         w
     }
 
@@ -925,7 +1172,7 @@ mod tests {
     fn run(w: &mut World, cfg: &Settings, wins: &mut [Win], seconds: f32) {
         w.screens[0].wins = (0..wins.len()).collect();
         for _ in 0..(seconds / TICK) as usize {
-            w.tick(cfg, wins, &|_| true, [-500.0, -500.0], Music::default());
+            w.whole(cfg, wins, &|_| true, &|_| [-500.0, -500.0], Music::default());
         }
     }
 
@@ -934,20 +1181,19 @@ mod tests {
     }
 
     fn quiet() -> Settings {
-        Settings { gusts: 0.0, wind: 0.0, turbulence: 0.0, melt: 0.0, ..Default::default() }
+        Settings { gusts: 0.0, wind: 0.0, turbulence: 0.0, melt: 0.0, build: 100.0, px_size: 3.0, ..Default::default() }
     }
 
     #[test]
     fn snow_builds_on_windows_and_at_the_bottom_in_both_modes() {
         for pixels in [0.0, 1.0] {
-            let cfg = Settings { pixels, amount: 600.0, ..Default::default() };
+            let cfg = Settings { pixels, amount: 600.0, build: 100.0, px_size: 3.0, ..Default::default() };
             let mut w = world(&cfg);
             let mut wins = [win(1, 300.0, 300.0, 700.0, 600.0)];
             run(&mut w, &cfg, &mut wins, 60.0);
             assert!(snow(&w.piles[0].pile) > 500.0, "window, pixels {pixels}: {}", snow(&w.piles[0].pile));
             assert!(snow(&w.screens[0].ground) > 1000.0, "bottom, pixels {pixels}");
             run(&mut w, &cfg, &mut wins, 900.0);
-            w.depths(&mut vec![]);
             assert!(w.piles[0].pile.high <= cfg.max_window + 14.0 * w.piles[0].pile.cell, "window pile grew past its limit");
             assert!(w.screens[0].ground.high <= cfg.max_ground + 14.0 * w.screens[0].ground.cell, "bottom pile grew past its limit");
         }
@@ -963,7 +1209,7 @@ mod tests {
                 let mut shifts = 0;
                 for k in 0..600 {
                     let old: Vec<_> = w.screens[0].flakes.iter().map(|f| (f.pos[0], f.landed)).collect();
-                    w.tick(&cfg, &mut [], &|_| true, [-500.0; 2], Music { level: 1.0, beat: k % 15 == 0 });
+                    w.whole(&cfg, &mut [], &|_| true, &|_| [-500.0; 2], Music { level: 1.0, beat: k % 15 == 0 });
                     // One that landed starts again somewhere else.
                     shifts += old.iter().zip(&w.screens[0].flakes).filter(|((x, landed), f)| !landed && f.pos[0] != *x).count();
                 }
@@ -1032,9 +1278,9 @@ mod tests {
         // Closing turns the rest into falling clumps, which reach the bottom.
         let ground = snow(&w.screens[0].ground);
         run(&mut w, &calm, &mut [], TICK * 1.01);
-        assert!(w.piles.is_empty() && !w.air.loose.is_empty());
+        assert!(w.piles.is_empty() && !w.air.slabs.is_empty());
         run(&mut w, &calm, &mut [], 5.0);
-        assert!(w.air.loose.is_empty() && snow(&w.screens[0].ground) > ground);
+        assert!(w.air.slabs.is_empty() && w.air.bits.is_empty() && snow(&w.screens[0].ground) > ground);
     }
 
     #[test]
@@ -1043,11 +1289,11 @@ mod tests {
         let mut w = World::new(&cfg, 7, 1.0);
         // The second one is smaller and stands lower.
         let second = Rect { l: 1200.0, t: 150.0, r: 2000.0, b: 750.0 };
-        w.set_screens(&cfg, &[(SCREEN, 760.0), (second, 710.0)]);
+        w.set_screens(&[(SCREEN, 760.0), (second, 710.0)]);
         let mut wins = [win(1, 900.0, 400.0, 1600.0, 600.0)];
         let mut go = |w: &mut World, seconds: f32| {
             w.screens.iter_mut().for_each(|s| s.wins = vec![0]);
-            (0..(seconds / TICK) as usize).for_each(|_| w.tick(&cfg, &mut wins, &|_| true, [-500.0; 2], Music::default()));
+            (0..(seconds / TICK) as usize).for_each(|_| w.whole(&cfg, &mut wins, &|_| true, &|_| [-500.0; 2], Music::default()));
         };
         go(&mut w, 40.0);
         let half = |w: &World, from: f32| (0..20).map(|i| w.piles[0].pile.at(from + i as f32 * 10.0)).sum::<f32>() / 20.0;
@@ -1055,7 +1301,7 @@ mod tests {
         assert!(w.screens.iter().all(|s| snow(&s.ground) > 500.0));
 
         let before = snow(&w.screens[0].ground);
-        w.set_screens(&cfg, &[(SCREEN, 760.0)]);
+        w.set_screens(&[(SCREEN, 760.0)]);
         go(&mut w, 1.0);
         assert!(w.screens.len() == 1 && snow(&w.screens[0].ground) > before * 0.95, "the monitor that stayed lost its snow");
     }
@@ -1068,7 +1314,7 @@ mod tests {
         let before = snow(&w.piles[0].pile);
         // Another virtual desktop: gone from the list, but neither closed nor minimized.
         w.screens[0].wins.clear();
-        w.tick(&cfg, &mut [], &|_| false, [0.0; 2], Music::default());
+        w.whole(&cfg, &mut [], &|_| false, &|_| [0.0; 2], Music::default());
         // A trickle off the ends of a full pile is fine, falling down is not.
         assert!(snow(&w.piles[0].pile) > before * 0.99);
     }
@@ -1097,16 +1343,42 @@ mod tests {
         let calm = Settings { snowing: 0.0, ..cfg };
         let (before, depth) = (snow(&w.screens[0].ground), w.screens[0].ground.at(450.0));
         for k in 0..=15 {
-            w.tick(&calm, &mut [], &|_| true, [400.0 + 20.0 * k as f32, 755.0], Music::default());
+            w.whole(&calm, &mut [], &|_| true, &|t| [400.0 + 20.0 * k as f32 + 600.0 * t, 755.0], Music::default());
         }
-        assert!(!w.air.loose.is_empty(), "a fast plow must throw some snow up");
+        assert!(!w.air.bits.is_empty(), "a fast plow must throw some snow up");
         for _ in 0..90 {
-            w.tick(&calm, &mut [], &|_| true, [700.0, 755.0], Music::default());
+            w.whole(&calm, &mut [], &|_| true, &|_| [720.0, 755.0], Music::default());
         }
         let g = &w.screens[0].ground;
         assert!(depth > 5.0 && g.at(450.0) < depth * 0.7, "behind it {depth} became {}", g.at(450.0));
         assert!((700..780).any(|x| g.at(x as f32) > depth * 1.5), "nothing heaped up ahead");
         assert!((snow(g) - before).abs() < before * 0.03, "{before} became {}", snow(g));
+    }
+
+    /// Asked for by the user: playing with the piles must not leave spikes.
+    #[test]
+    fn a_cursor_that_scrubs_through_snow_leaves_it_smooth() {
+        for pixels in [0.0, 1.0] {
+            let cfg = Settings { pixels, amount: 2000.0, speed: 300.0, build: 300.0, ..quiet() };
+            let mut w = world(&cfg);
+            run(&mut w, &cfg, &mut [], 40.0);
+            w.screens[0].flakes.clear();
+            // Heaps higher than the limit would sink in.
+            let calm = Settings { snowing: 0.0, max_ground: 400.0, ..cfg };
+            let hand = |t: f32| [600.0 + 330.0 * (t * 0.8 * TAU).sin(), 735.0 + 14.0 * (t * 2.3 * TAU).sin()];
+            let (before, depth, mut worst) = (snow(&w.screens[0].ground), w.screens[0].ground.at(600.0), 0.0f32);
+            for k in 0..60 {
+                w.whole(&calm, &mut [], &|_| true, &|t| hand(k as f32 * TICK + t), Music::default());
+                let g = &w.screens[0].ground;
+                // How far a tip stands out from the snow 6 px beside it
+                worst = (10..1190).map(|x| x as f32).map(|x| g.at(x) - g.at(x - 6.0).max(g.at(x + 6.0))).fold(worst, f32::max);
+            }
+            assert!(depth > 30.0 && worst < 7.0, "pixels {pixels}: a spike of {worst} px in snow {depth} px deep");
+            run(&mut w, &calm, &mut [], 3.0);
+            let g = &w.screens[0].ground;
+            assert!(g.at(600.0) < depth * 0.6, "pixels {pixels}: {depth} px became {}, that is no track", g.at(600.0));
+            assert!((snow(g) - before).abs() < before * 0.02, "pixels {pixels}: {before} became {}", snow(g));
+        }
     }
 
     #[test]
@@ -1120,9 +1392,38 @@ mod tests {
             let calm = Settings { snowing: 0.0, ..cfg };
             w.screens[0].flakes.clear();
             let (pile, ground) = (snow(&w.piles[0].pile), snow(&w.screens[0].ground));
+            // Asked for by the user: it comes down as a pile, not as a cloud of dots.
+            run(&mut w, &calm, &mut [], 0.3);
+            let whole: f32 = w.air.slabs.iter().flat_map(|s| &s.cols).map(|c| (c[1] - c[0]) * CELL).sum();
+            assert!(whole > pile * 0.7 && w.air.slabs.len() < 30, "pixels {pixels}: of {pile}, {whole} is left in {} pieces", w.air.slabs.len());
             run(&mut w, &calm, &mut [], 4.0);
             let got = snow(&w.screens[0].ground) - ground;
-            assert!(w.air.loose.is_empty() && got > pile * 0.85 && got < pile * 1.05, "pixels {pixels}: {pile} fell, {got} arrived");
+            assert!(w.air.slabs.is_empty() && w.air.bits.is_empty() && got > pile * 0.85 && got < pile * 1.05, "pixels {pixels}: {pile} fell, {got} arrived");
+        }
+    }
+
+    /// Asked for by the user: snow that just falls on a window stays there. Only a push sends it over the sides.
+    #[test]
+    fn snowfall_does_not_run_over_the_sides_of_a_window() {
+        for (pixels, px_size) in [(0.0, 1.0), (1.0, 1.0), (1.0, 3.0), (2.0, 2.0)] {
+            let cfg = Settings { pixels, px_size, amount: 3000.0, speed: 400.0, behind: 0.0, front: 0.0, ..quiet() };
+            let (mut w, mut wins, mut over) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)], 0);
+            for _ in 0..90 {
+                run(&mut w, &cfg, &mut wins, 1.0);
+                over += w.air.bits.len();
+            }
+            let p = &w.piles[0].pile;
+            let (end, middle) = (p.at(1.0).max(p.at(390.0)), p.at(196.0));
+            assert!(over == 0, "pixels {pixels}, size {px_size}: {over} bits went over the sides");
+            assert!(middle > 14.0 && end < 6.0, "pixels {pixels}, size {px_size}: {middle} px in the middle, {end} px at the ends");
+            // A hand that shakes the window still gets some off.
+            for k in 0..12 {
+                let to = 300.0 + 90.0 * (k % 2) as f32;
+                (wins[0].rect.l, wins[0].rect.r) = (to, to + 400.0);
+                run(&mut w, &cfg, &mut wins, TICK * 1.01);
+                over += w.air.bits.len();
+            }
+            assert!(over > 10, "pixels {pixels}, size {px_size}: shaking the window loosens nothing");
         }
     }
 
@@ -1140,7 +1441,7 @@ mod tests {
             run(&mut w, &calm, &mut wins, TICK * 1.01);
         }
         let low = snow(&w.piles[0].pile);
-        assert!(low < before * 0.95 && w.air.loose.iter().any(|f| f.push[1] < 0.0), "{before} became {low}: nothing flew up");
+        assert!(low < before * 0.95 && w.air.slabs.iter().any(|f| f.vel[1] < 0.0), "{before} became {low}: nothing flew up");
         run(&mut w, &calm, &mut wins, 3.0);
         let after = snow(&w.piles[0].pile);
         assert!(after > before * 0.75 && after > low, "{before} became {low}, then {after}");
@@ -1150,15 +1451,36 @@ mod tests {
     fn gusts_and_beats_move_the_air() {
         let cfg = Settings { gust_every: 3.0, wind: 0.0, ..Default::default() };
         let mut w = world(&cfg);
-        let strongest = (0..600).map(|_| w.blow(&cfg, Music::default()).1.abs()).fold(0.0, f32::max);
+        let mut blow = |cfg: &Settings, beat: bool| {
+            w.blow(cfg, Music { level: 1.0, beat });
+            (w.wind.steady, w.wind.gust(600.0))
+        };
+        let strongest = (0..1200).map(|_| blow(&cfg, false).1.abs()).fold(0.0, f32::max);
         assert!(strongest > 100.0);
         let cfg = quiet();
         let mut sides = [0, 1].map(|_| {
-            w.blow(&cfg, Music { level: 1.0, beat: true });
-            (0..8).map(|_| w.blow(&cfg, Music::default()).0).last().unwrap()
+            blow(&cfg, true);
+            (0..8).map(|_| blow(&cfg, false).0).last().unwrap()
         });
         sides.sort_by(f32::total_cmp);
         assert!(sides[0] < -20.0 && sides[1] > 20.0, "beats should sway both ways: {sides:?}");
+    }
+
+    /// Asked for by the user: a gust swells and fades without a jolt.
+    #[test]
+    fn gusts_are_gentle() {
+        let cfg = Settings { style: 3.0, gust_every: 3.0, pile_ground: 0.0, amount: 100.0, music: 0.0, ..quiet() };
+        let cfg = Settings { gusts: 1.0, ..cfg };
+        let mut w = world(&cfg);
+        let (mut top, mut jolt, mut old) = (0.0f32, 0.0f32, vec![]);
+        for _ in 0..1800 {
+            w.whole(&cfg, &mut [], &|_| true, &|_| [-500.0; 2], Music::default());
+            let now: Vec<_> = w.screens[0].flakes.iter().map(|f| f.drift).collect();
+            top = now.iter().map(|v| v.abs()).fold(top, f32::max);
+            jolt = now.iter().zip(&old).map(|(a, b): (&f32, &f32)| (a - b).abs()).fold(jolt, f32::max);
+            old = now;
+        }
+        assert!(top > 150.0 && jolt < top * 0.05, "gusts of {top} px/s change by {jolt} px/s from one step to the next");
     }
 
     #[test]
@@ -1172,5 +1494,36 @@ mod tests {
         let after = snow(&w.piles[0].pile);
         assert!((after - before).abs() < before * 0.1, "{before} became {after}");
         run(&mut w, &cfg, &mut [win(1, 300.0, 300.0, 700.0, 600.0)], 5.0);
+    }
+
+    /// Tells how much processor time the physics takes at its worst: cargo test --release -- --ignored --nocapture pace
+    #[test]
+    #[ignore = "measures time"]
+    fn pace() {
+        for (look, pixels, px_size) in [("smooth", 0.0, 1.0), ("8-bit", 1.0, 1.0)] {
+            let cfg = Settings { pixels, px_size, max_window: 60.0, max_ground: 120.0, melt: 0.0, ..Default::default() };
+            let fast = Settings { amount: 4000.0, speed: 600.0, build: 500.0, ..cfg.clone() };
+            for scene in ["calm", "scrub", "close"] {
+                let mut w = World::new(&cfg, 7, 1.0);
+                w.set_screens(&[(Rect { l: 0.0, t: 0.0, r: 2560.0, b: 1440.0 }, 1392.0)]);
+                let mut wins: Vec<Win> = (0..6).map(|i| win(i, 40.0 + 420.0 * i as f32, 300.0 + 90.0 * i as f32, 440.0 + 420.0 * i as f32, 1000.0)).collect();
+                run(&mut w, &fast, &mut wins, 40.0);
+                run(&mut w, &cfg, &mut wins, 3.0);
+                if scene == "close" {
+                    // Three at once
+                    wins.truncate(3);
+                    w.screens[0].wins.truncate(3);
+                }
+                let (start, mut worst) = (std::time::Instant::now(), 0.0f64);
+                for k in 0..60 {
+                    let hand = |s: f32| [1280.0 + 900.0 * ((k as f32 * TICK + s) * 3.0).sin(), 1340.0 + 30.0 * ((k as f32 * TICK + s) * 11.0).cos()];
+                    let step = std::time::Instant::now();
+                    w.whole(&cfg, &mut wins, &|_| true, &|s| if scene == "scrub" { hand(s) } else { [-500.0; 2] }, Music::default());
+                    worst = worst.max(step.elapsed().as_secs_f64() * 1000.0);
+                }
+                let air = (w.air.slabs.len(), w.air.bits.len());
+                println!("{look:7} {scene:6} {:6.2} ms per second, worst step {worst:.2} ms, in the air at the end {air:?}", start.elapsed().as_secs_f64() * 500.0);
+            }
+        }
     }
 }

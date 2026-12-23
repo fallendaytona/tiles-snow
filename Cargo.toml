@@ -1,11 +1,10 @@
 [package]
 name = "snow-window"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 description = "Snow that falls over the desktop and piles up on windows"
 
 [dependencies]
-font8x8 = { version = "0.3.1", default-features = false }
 
 # 0.58 is the newest release that builds with the plain GNU toolchain; later ones also need an assembler.
 [dependencies.windows]

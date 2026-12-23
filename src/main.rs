@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod art;
 mod audio;
 mod desktop;
 mod gfx;
@@ -13,7 +14,8 @@ mod snow;
 mod sprites;
 mod stage;
 
-use panel::{Act, H, Key, Panel, TITLE, W};
+use art::{H, W};
+use panel::{Act, Key, Panel};
 use settings::Settings;
 use stage::SHARED;
 use std::cell::RefCell;
@@ -96,7 +98,12 @@ impl App {
             _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
             let work = info.rcWork;
             let fits = ((work.right - work.left) / W).min((work.bottom - work.top) / H);
-            let zoom = (((self.panel.cfg.menu_size + 1.0) * dpi as f32 / 96.0).round() as i32).clamp(1, fits.max(1));
+            // Whole steps only, so that every pixel of the menu stays sharp
+            let zoom = match self.panel.cfg.menu_size as i32 {
+                0 => (dpi as f32 / 96.0).round() as i32,
+                n => n,
+            };
+            let zoom = zoom.clamp(1, fits.max(1));
             let (w, h) = (W * zoom, H * zoom);
             let (x, y) = if fresh { ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2) } else { (r.left, r.top) };
             let (x, y) = (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top));
@@ -270,7 +277,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         // The top edge works like a title bar, all but the close button.
         WM_NCHITTEST => {
             let (x, y) = inside();
-            let bar = app(|a| y < TITLE * a.zoom && x < (W - 46) * a.zoom).unwrap_or(false);
+            let bar = app(|a| {
+                let (x, y) = spot(a, x, y);
+                a.panel.drags(x, y)
+            });
+            let bar = bar.unwrap_or(false);
             return LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize);
         }
         WM_MOUSEMOVE => {
@@ -360,6 +371,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_CLOSE => {
             _ = KillTimer(h, READOUT);
             _ = ShowWindow(h, SW_HIDE);
+            app(|a| a.panel.rest());
             SetTimer(h, SLIM, 1000, None);
         }
         OPEN => open_menu(h),

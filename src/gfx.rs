@@ -13,6 +13,8 @@ use windows::{
 };
 
 pub const MAX_WINS: usize = 64;
+/// Piles on windows and at the bottom, and pieces of them in the air
+pub const MAX_PILES: usize = 480;
 
 /// Matches `cbuffer Frame` in shaders.hlsl.
 #[repr(C)]
@@ -20,16 +22,19 @@ pub const MAX_WINS: usize = 64;
 pub struct Frame {
     pub to_ndc: [f32; 2],
     pub glide: f32,
+    pub fine: f32,
     pub cell: f32,
+    pub px: f32,
     pub win_count: u32,
     pub pixels: u32,
     pub shade: f32,
     pub fade: f32,
+    pub unused: [f32; 2],
     pub top_color: [f32; 4],
     pub deep_color: [f32; 4],
     pub win: [[f32; 4]; MAX_WINS],
-    pub pile: [[f32; 4]; MAX_WINS + 1],
-    pub span: [[u32; 4]; MAX_WINS + 1],
+    pub pile: [[f32; 4]; MAX_PILES],
+    pub span: [[u32; 4]; MAX_PILES],
 }
 
 /// A GPU buffer that is rewritten often and grows when needed.
@@ -239,7 +244,7 @@ impl Gfx {
         Ok(())
     }
 
-    /// Takes the depth of every pile column one physics step ago and now.
+    /// Takes the depth of every pile column one physics step ago and now, and the edges of pieces in the air.
     pub fn set_depths(&mut self, depths: &[[f32; 2]]) -> Result<()> {
         let mut stream = std::mem::take(&mut self.depths);
         let grown = self.fill(&mut stream, D3D11_BIND_SHADER_RESOURCE, depths)?;

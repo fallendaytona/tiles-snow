@@ -43,9 +43,9 @@ pub const GRID: usize = 16;
 pub const FINE: usize = 64;
 /// Smooth sprites: 0 is soft, 1 is round, the rest are crystals.
 pub const CRYSTALS: usize = 30;
-/// Pixel snow: this many clumps to fall as flakes, and after them bigger lumps that break off piles.
+/// Pixel snow: this many clumps to fall as flakes, and after them the tiny bits that loose snow is made of.
 pub const CLUMPS: usize = 224;
-const LUMPS: usize = 32;
+pub const BITS: usize = 32;
 
 pub struct Sprite {
     /// Premultiplied RGBA, `GRID` or `FINE` square
@@ -64,10 +64,11 @@ pub fn make(cfg: &Settings, seed: u64) -> Vec<Sprite> {
     let mut rng = Rng::new(seed);
     if cfg.pixels > 0.5 {
         let (small, big) = (cfg.clump_min.min(cfg.clump_max), cfg.clump_max.max(cfg.clump_min));
-        // About 12 px across, whatever the size of a pixel
-        let lump = (12.0 / cfg.px_size).clamp(big, GRID as f32 - 2.0);
-        let across = |i: usize| if i < CLUMPS { (small, big) } else { (lump * 0.6, lump) };
-        return (0..CLUMPS + LUMPS).map(|i| clump(&mut rng, cfg, across(i))).collect();
+        // Bits are about 3 px across, or a single pixel when those are bigger.
+        let across = |i: usize| if i < CLUMPS { (small, big) } else { (1.0, (4.0 / cfg.px_size).floor().max(1.0)) };
+        // They are mostly white. Shaded like flakes, a cloud of them would look like confetti.
+        let light = Settings { shade: cfg.shade * 0.45, ..cfg.clone() };
+        return (0..CLUMPS + BITS).map(|i| clump(&mut rng, if i < CLUMPS { cfg } else { &light }, across(i))).collect();
     }
     let soft = |x: f32, y: f32| (1.0 - x * x - y * y).max(0.0).powf(1.4);
     let round = |x: f32, y: f32| (15.0 * (0.93 - x.hypot(y))).clamp(0.0, 1.0);

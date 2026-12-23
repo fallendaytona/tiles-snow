@@ -73,88 +73,88 @@ macro_rules! settings {
 
 settings! {
     Fall {
-        snowing, "SNOWING", Toggle, 1, "Snow falls while this is on. Off lets the last flakes land and keeps the piles.";
-        amount, "AMOUNT", Slider(0.0, 4000.0, 50.0, ""), 700, "How much snow is in the air: flakes on a 1920 x 1080 screen. Bigger screens get more.";
-        speed, "SPEED", Slider(10.0, 600.0, 5.0, " PX/S"), 75, "How fast the average flake falls.";
-        speed_var, "SPEED MIX", Slider(0.0, 100.0, 5.0, "%"), 40, "How much faster or slower flakes are than each other.";
-        style, "FALL STYLE", Choice(&["DRIFT", "FLUTTER", "SPIRAL", "STRAIGHT", "BLIZZARD"]), 0, "The path flakes take on their way down.";
-        sway, "SWAY WIDTH", Slider(0.0, 300.0, 5.0, "%"), 100, "How far flakes swing from side to side.";
-        sway_speed, "SWAY SPEED", Slider(10.0, 300.0, 5.0, "%"), 100, "How quickly flakes swing from side to side.";
-        turbulence, "TURBULENCE", Slider(0.0, 100.0, 5.0, "%"), 25, "Swirling air that makes nearby flakes wander together.";
-        front, "IN FRONT", Slider(0.0, 100.0, 1.0, "%"), 12, "Share of flakes that drift in front of windows.";
-        behind, "BEHIND", Slider(0.0, 100.0, 1.0, "%"), 20, "Share that slips behind windows and lands at the bottom. The rest lands on windows.";
+        snowing, "Snowing", Toggle, 1, "Snow falls while this is on. Off lets the last flakes land and keeps the piles.";
+        amount, "Amount", Slider(0.0, 4000.0, 50.0, ""), 700, "How much snow is in the air: flakes on a 1920 x 1080 screen. Bigger screens get more.";
+        speed, "Speed", Slider(10.0, 600.0, 5.0, " px/s"), 75, "How fast the average flake falls.";
+        speed_var, "Speed Mix", Slider(0.0, 100.0, 5.0, "%"), 40, "How much faster or slower flakes are than each other.";
+        style, "Fall Style", Choice(&["Drift", "Flutter", "Spiral", "Straight", "Blizzard"]), 0, "The path flakes take on their way down.";
+        sway, "Sway Width", Slider(0.0, 300.0, 5.0, "%"), 100, "How far flakes swing from side to side.";
+        sway_speed, "Sway Speed", Slider(10.0, 300.0, 5.0, "%"), 100, "How quickly flakes swing from side to side.";
+        turbulence, "Turbulence", Slider(0.0, 100.0, 5.0, "%"), 25, "Swirling air that makes nearby flakes wander together.";
+        front, "In Front", Slider(0.0, 100.0, 1.0, "%"), 12, "Share of flakes that drift in front of windows.";
+        behind, "Behind", Slider(0.0, 100.0, 1.0, "%"), 20, "Share that slips behind windows and lands at the bottom. The rest lands on windows.";
     }
     Look {
-        shape, "SHAPE", Choice(&["SOFT", "ROUND", "CRYSTAL", "MIX"]), 3, "Flake shape when pixel snow is off. MIX turns the big ones into crystals.";
-        size_min, "SMALLEST", Slider(1.0, 64.0, 1.0, " PX"), 3, "Size of the smallest flakes.";
-        size_max, "BIGGEST", Slider(1.0, 96.0, 1.0, " PX"), 11, "Size of the biggest flakes.";
-        opacity, "OPACITY", Slider(5.0, 100.0, 5.0, "%"), 95, "How solid flakes look, pixel snow included.";
-        depth, "DEPTH", Slider(0.0, 100.0, 5.0, "%"), 55, "Makes small flakes fainter and slower, as if they were far away.";
-        spin, "SPIN", Slider(0.0, 300.0, 5.0, "%"), 100, "How fast crystals turn.";
-        twinkle, "TWINKLE", Slider(0.0, 100.0, 5.0, "%"), 0, "Makes flakes glint as they fall, pixel snow included.";
-        color_a, "COLOR A", Color, 0xFFFFFF, "Each flake gets a random mix of color A and color B.";
-        color_b, "COLOR B", Color, 0xD6E8FF, "Each flake gets a random mix of color A and color B.";
+        shape, "Shape", Choice(&["Soft", "Round", "Crystal", "Mix"]), 3, "Flake shape when pixel snow is off. Mix turns the big ones into crystals.";
+        size_min, "Smallest", Slider(1.0, 64.0, 1.0, " px"), 3, "Size of the smallest flakes.";
+        size_max, "Biggest", Slider(1.0, 96.0, 1.0, " px"), 11, "Size of the biggest flakes.";
+        opacity, "Opacity", Slider(5.0, 100.0, 5.0, "%"), 95, "How solid flakes look, pixel snow included.";
+        depth, "Depth", Slider(0.0, 100.0, 5.0, "%"), 55, "Makes small flakes fainter and slower, as if they were far away.";
+        spin, "Spin", Slider(0.0, 300.0, 5.0, "%"), 100, "How fast crystals turn.";
+        twinkle, "Twinkle", Slider(0.0, 100.0, 5.0, "%"), 0, "Makes flakes glint as they fall, pixel snow included.";
+        color_a, "Color A", Color, 0xFFFFFF, "Each flake gets a random mix of color A and color B.";
+        color_b, "Color B", Color, 0xD6E8FF, "Each flake gets a random mix of color A and color B.";
     }
     Pixels {
-        pixels, "PIXEL SNOW", Choice(&["OFF", "8-BIT", "24-BIT"]), 0, "8-BIT: flat pixels from a 256-color palette. 24-BIT: each pixel gets its own shade. OFF: smooth.";
-        straight, "FALL STRAIGHT", Toggle, 1, "Clumps fall straight down. Off lets sway, swirls, wind and music move them sideways.";
-        px_size, "PIXEL SIZE", Slider(1.0, 8.0, 1.0, " PX"), 4, "Size of one pixel, in flakes and in piles.";
-        clump_min, "SMALLEST", Slider(1.0, 14.0, 1.0, " WIDE"), 2, "Pixels across the smallest clumps.";
-        clump_max, "BIGGEST", Slider(1.0, 14.0, 1.0, " WIDE"), 6, "Pixels across the biggest clumps.";
-        rough, "ROUGHNESS", Slider(0.0, 100.0, 5.0, "%"), 55, "0 grows neat round clumps, 100 grows wild uneven ones.";
-        shade, "SHADING", Slider(0.0, 100.0, 5.0, "%"), 60, "How much each pixel varies between the two colors below.";
-        px_light, "LIGHT COLOR", Color, 0xFFFFFF, "Color of the lit side of a clump.";
-        px_dark, "SHADE COLOR", Color, 0x8DB6EE, "Color of the shaded side of a clump.";
-        shape_motion, "SHAPE MOTION", Slider(0.0, 100.0, 5.0, "%"), 100, "How much a clump's shape decides its fall: wide ones sink slowly, dense ones drop.";
-        px_spin, "SPIN", Slider(0.0, 100.0, 5.0, "%"), 0, "Lets clumps turn. 0 keeps their pixels upright.";
+        pixels, "Pixel Snow", Choice(&["Off", "8-bit", "24-bit"]), 0, "8-bit: flat pixels from a 256-color palette. 24-bit: each pixel gets its own shade. Off: smooth flakes.";
+        straight, "Fall Straight", Toggle, 1, "Clumps fall straight down. Off lets sway, swirls, wind and music move them sideways.";
+        px_size, "Pixel Size", Slider(1.0, 8.0, 1.0, " px"), 1, "Size of one pixel, in flakes and in piles.";
+        clump_min, "Smallest", Slider(1.0, 14.0, 1.0, " pixels"), 2, "Pixels across the smallest clumps.";
+        clump_max, "Biggest", Slider(1.0, 14.0, 1.0, " pixels"), 6, "Pixels across the biggest clumps.";
+        rough, "Roughness", Slider(0.0, 100.0, 5.0, "%"), 55, "0 grows neat round clumps, 100 grows wild uneven ones.";
+        shade, "Shading", Slider(0.0, 100.0, 5.0, "%"), 60, "How much each pixel varies between the two colors below.";
+        px_light, "Light Color", Color, 0xFFFFFF, "Color of the lit side of a clump.";
+        px_dark, "Shade Color", Color, 0x8DB6EE, "Color of the shaded side of a clump.";
+        shape_motion, "Shape Motion", Slider(0.0, 100.0, 5.0, "%"), 100, "How much a clump's shape decides its fall: wide ones sink slowly, dense ones drop.";
+        px_spin, "Spin", Slider(0.0, 100.0, 5.0, "%"), 0, "Lets clumps turn. 0 keeps their pixels upright.";
     }
     Wind {
-        wind, "STEADY WIND", Slider(-400.0, 400.0, 5.0, " PX/S"), 10, "Constant wind. Below zero blows left, above zero blows right.";
-        gusts, "GUSTS", Toggle, 1, "Now and then a gust bends the snowfall.";
-        gust_power, "GUST POWER", Slider(0.0, 800.0, 10.0, " PX/S"), 260, "How hard gusts blow.";
-        gust_every, "GUST EVERY", Slider(3.0, 120.0, 1.0, " S"), 20, "Average time between gusts.";
-        gust_blow, "BLOW PILES", Slider(0.0, 100.0, 5.0, "%"), 40, "How much loose snow a gust lifts off the piles.";
-        music, "MUSIC WIND", Toggle, 1, "The wind moves to the beat of whatever this PC is playing. Nothing is recorded.";
-        music_power, "MUSIC POWER", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the beat moves the snow.";
-        music_move, "ON THE BEAT", Choice(&["SWAY", "PUSH", "BOUNCE"]), 0, "SWAY swaps sides, PUSH blows one way, BOUNCE makes flakes hop.";
+        wind, "Steady Wind", Slider(-400.0, 400.0, 5.0, " px/s"), 10, "Constant wind. Below zero blows left, above zero blows right.";
+        gusts, "Gusts", Toggle, 1, "Now and then a gust bends the snowfall.";
+        gust_power, "Gust Power", Slider(0.0, 800.0, 10.0, " px/s"), 260, "How hard gusts blow.";
+        gust_every, "Gust Every", Slider(3.0, 120.0, 1.0, " s"), 20, "Average time between gusts.";
+        gust_blow, "Blow Piles", Slider(0.0, 100.0, 5.0, "%"), 40, "How much loose snow a gust lifts off the piles.";
+        music, "Music Wind", Toggle, 1, "The wind moves to the beat of whatever this PC is playing. Nothing is recorded.";
+        music_power, "Music Power", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the beat moves the snow.";
+        music_move, "On the Beat", Choice(&["Sway", "Push", "Bounce"]), 0, "Sway swaps sides, Push blows one way, Bounce makes flakes hop.";
     }
     Piles {
-        pile_windows, "ON WINDOWS", Toggle, 1, "Snow piles up on top of open windows.";
-        pile_ground, "AT BOTTOM", Toggle, 1, "Snow piles up at the bottom of the screen.";
-        floor, "BOTTOM IS", Choice(&["TASKBAR", "SCREEN EDGE"]), 0, "Rest on the taskbar, or build from the last row of pixels and cover it.";
-        build, "BUILD-UP", Slider(0.0, 500.0, 5.0, "%"), 100, "How quickly landed snow adds up.";
-        max_window, "WINDOW DEPTH", Slider(0.0, 200.0, 2.0, " PX"), 26, "Deepest pile on a window.";
-        max_ground, "BOTTOM DEPTH", Slider(0.0, 400.0, 2.0, " PX"), 56, "Deepest pile at the bottom of the screen.";
-        steep, "STEEPNESS", Slider(5.0, 80.0, 1.0, " DEG"), 45, "Slope at which piles start to slide.";
-        melt, "MELTING", Slider(0.0, 60.0, 0.5, " PX/MIN"), 1, "How fast piles melt away. 0 keeps them forever.";
-        shake, "SHAKE LOOSE", Slider(0.0, 300.0, 5.0, "%"), 100, "How easily snow falls off a window you drag. 0 glues it on.";
-        pile_top, "TOP COLOR", Color, 0xFFFFFF, "Color of fresh snow on the surface of a pile.";
-        pile_deep, "DEEP COLOR", Color, 0xBFD6F3, "Color of the snow deep inside a pile.";
+        pile_windows, "On Windows", Toggle, 1, "Snow piles up on top of open windows.";
+        pile_ground, "At Bottom", Toggle, 1, "Snow piles up at the bottom of the screen.";
+        floor, "Bottom Is", Choice(&["Taskbar", "Screen Edge"]), 0, "Rest on the taskbar, or build from the last row of pixels and cover it.";
+        build, "Build-up", Slider(0.0, 500.0, 5.0, "%"), 35, "How quickly landed snow adds up.";
+        max_window, "Window Depth", Slider(0.0, 200.0, 2.0, " px"), 26, "Deepest pile on a window.";
+        max_ground, "Bottom Depth", Slider(0.0, 400.0, 2.0, " px"), 56, "Deepest pile at the bottom of the screen.";
+        steep, "Steepness", Slider(5.0, 80.0, 1.0, " deg"), 45, "Slope at which piles start to slide.";
+        melt, "Melting", Slider(0.0, 60.0, 0.5, " px/min"), 1, "How fast piles melt away. 0 keeps them forever.";
+        shake, "Shake Loose", Slider(0.0, 300.0, 5.0, "%"), 100, "How easily snow falls off a window you drag. 0 glues it on.";
+        pile_top, "Top Color", Color, 0xFFFFFF, "Color of fresh snow on the surface of a pile.";
+        pile_deep, "Deep Color", Color, 0xBFD6F3, "Color of the snow deep inside a pile.";
     }
     Mouse {
-        mouse, "MOUSE PLAY", Toggle, 1, "The cursor pushes flakes around.";
-        mouse_size, "REACH", Slider(10.0, 300.0, 5.0, " PX"), 70, "How close flakes must be to feel the cursor.";
-        mouse_push, "PUSH", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the cursor pushes flakes.";
-        mouse_sweep, "SWEEP PILES", Toggle, 1, "Moving the cursor through a pile plows the snow along.";
+        mouse, "Mouse Play", Toggle, 1, "The cursor pushes flakes around.";
+        mouse_size, "Reach", Slider(10.0, 300.0, 5.0, " px"), 70, "How close flakes must be to feel the cursor.";
+        mouse_push, "Push", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the cursor pushes flakes.";
+        mouse_sweep, "Sweep Piles", Toggle, 1, "Moving the cursor through a pile plows the snow along.";
     }
     Screen {
-        fps, "FRAME RATE", Choice(&["60", "120", "MAX"]), 1, "Lower is lighter on the PC. MAX uses everything the monitor can show.";
-        monitors, "MONITORS", Choice(&["ALL", "MAIN ONLY"]), 0, "Which screens it snows on.";
-        maximized, "IF MAXIMIZED", Choice(&["LIGHT SNOW", "FULL SNOW", "HIDE"]), 0, "What happens on a screen where a window is maximized.";
-        fullscreen, "PAUSE IN GAMES", Toggle, 1, "Hides the snow while a game or video fills the screen.";
-        capture, "HIDE ON SHARE", Toggle, 0, "Keeps the snow out of screen sharing, screenshots and recordings. You still see it.";
-        menu_size, "MENU SIZE", Choice(&["1X", "2X", "3X", "4X"]), 1, "How big this menu is.";
+        fps, "Frame Rate", Choice(&["60", "120", "Max"]), 1, "Lower is lighter on the PC. Max uses everything the monitor can show.";
+        monitors, "Monitors", Choice(&["All", "Main Only"]), 0, "Which screens it snows on.";
+        maximized, "If Maximized", Choice(&["Light Snow", "Full Snow", "Hide"]), 0, "What happens on a screen where a window is maximized.";
+        fullscreen, "Pause in Games", Toggle, 1, "Hides the snow while a game or video fills the screen.";
+        capture, "Hide on Share", Toggle, 0, "Keeps the snow out of screen sharing, screenshots and recordings. You still see it.";
+        menu_size, "Menu Size", Choice(&["Auto", "1x", "2x", "3x"]), 0, "How big this menu is. Auto follows the scaling set in Windows.";
     }
 }
 
 /// One-click looks: what differs from the defaults.
 pub const PRESETS: &[(&str, &[(&str, f32)])] = &[
-    ("CLASSIC", &[]),
-    ("CALM", &[("amount", 260.0), ("speed", 38.0), ("sway", 140.0), ("sway_speed", 60.0), ("wind", 0.0), ("gusts", 0.0), ("turbulence", 10.0)]),
-    ("FLUFFY", &[("amount", 320.0), ("speed", 55.0), ("style", 1.0), ("shape", 0.0), ("size_min", 8.0), ("size_max", 24.0), ("opacity", 85.0), ("build", 60.0), ("max_window", 40.0), ("max_ground", 90.0), ("steep", 60.0)]),
-    ("BLIZZARD", &[("amount", 2600.0), ("speed", 150.0), ("style", 4.0), ("size_max", 8.0), ("wind", 160.0), ("gust_power", 520.0), ("gust_every", 7.0), ("turbulence", 60.0), ("build", 40.0), ("max_window", 44.0), ("max_ground", 110.0)]),
-    ("8-BIT", &[("pixels", 1.0), ("amount", 320.0), ("build", 60.0)]),
-    ("8-BIT STORM", &[("pixels", 1.0), ("straight", 0.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("sway", 0.0), ("turbulence", 0.0), ("music_move", 1.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 300.0), ("gust_every", 9.0), ("build", 25.0), ("max_window", 42.0), ("max_ground", 96.0)]),
+    ("Classic", &[]),
+    ("Calm", &[("amount", 260.0), ("speed", 38.0), ("sway", 140.0), ("sway_speed", 60.0), ("wind", 0.0), ("gusts", 0.0), ("turbulence", 10.0)]),
+    ("Fluffy", &[("amount", 320.0), ("speed", 55.0), ("style", 1.0), ("shape", 0.0), ("size_min", 8.0), ("size_max", 24.0), ("opacity", 85.0), ("build", 15.0), ("max_window", 40.0), ("max_ground", 90.0), ("steep", 60.0)]),
+    ("Blizzard", &[("amount", 2600.0), ("speed", 150.0), ("style", 4.0), ("size_max", 8.0), ("wind", 160.0), ("gust_power", 520.0), ("gust_every", 7.0), ("turbulence", 60.0), ("build", 5.0), ("max_window", 44.0), ("max_ground", 110.0)]),
+    ("8-Bit", &[("pixels", 1.0), ("amount", 320.0)]),
+    ("8-Bit Storm", &[("pixels", 1.0), ("straight", 0.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("sway", 0.0), ("turbulence", 0.0), ("music_move", 1.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 300.0), ("gust_every", 9.0), ("build", 15.0), ("max_window", 42.0), ("max_ground", 96.0)]),
 ];
 
 pub fn index(key: &str) -> Option<usize> {

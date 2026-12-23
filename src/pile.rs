@@ -4,12 +4,18 @@ use crate::snow::TICK;
 use crate::sprites::Sprite;
 use std::{iter::repeat_n, mem::take, ops::Range};
 
+/// Width of a column in px at 100% display scaling. The GPU draws smooth lines or pixels of any size from column to column,
+/// so narrower ones would only cost time.
+pub const CELL: f32 = 3.0;
 /// How hard a slope pulls on sliding snow, in px/s². With real gravity a slide would be over before anyone saw it.
 const PULL: f32 = 1100.0;
 /// Speed of snow that has just come loose, in px/s
 const KICK: f32 = 30.0;
-/// Sliding snow is braked harder the faster it goes. At this many px/s it halves its speed with every step.
-const DRAG: f32 = 5000.0;
+/// However fast snow slides, over this many px it loses half its speed.
+const BRAKE: f32 = 170.0;
+/// How quickly sliding snow spreads out and how quickly its surface evens out, in px²/s. Without these it would bunch up into needles.
+const SPREAD: f32 = 110.0;
+const EVEN: f32 = 450.0;
 /// Snow keeps sliding until the slope is this much flatter than the one it came loose on. That makes avalanches.
 const STOP: f32 = 0.7;
 /// Packed snow holds slopes this many times as steep as loose snow.
@@ -17,10 +23,20 @@ const HOLD: f32 = 2.2;
 /// Snow sags slowly where its depth times its slope is more than this many px. So thin snow keeps its shape,
 /// deep snow turns into smooth drifts, and piles get round shoulders.
 const SAG: f32 = 8.0;
+/// Crests are never sharper than a circle with this radius, in px: those of snow that lies still, and those of moving snow.
+const ROUND: f32 = 15.0;
+const DOME: f32 = 25.0;
 /// The lowest px are frozen to the window: no shaking gets them off.
 const CRUST: f32 = 5.0;
+/// Snow keeps going over the ends of a window for this many seconds after a push.
+const STIR: f32 = 1.5;
 /// Aging is too slow to need every step, so the columns take turns: one in `TURNS` each step.
 pub const TURNS: usize = 15;
+
+/// The part of something that is done after `dt` seconds, when `part` of it is done after a thirtieth of a second.
+fn within(dt: f32, part: f32) -> f32 {
+    1.0 - (1.0 - part).powf(dt * 30.0)
+}
 
 /// A column of snow, `Pile::cell` px wide. All depths are in px.
 #[derive(Clone, Copy, Default)]
@@ -51,16 +67,30 @@ impl Col {
         self.firm = self.firm.min(self.rest);
     }
 
-    /// Takes away what cannot hold on where the snow beside it lies `steep` px lower. Loose snow holds `lim` px.
-    fn let_go(&mut self, steep: f32, lim: f32) -> f32 {
+    /// Takes up to `depth` px off the top. Returns how much that was and its speed.
+    fn take(&mut self, depth: f32) -> [f32; 2] {
+        let got = self.top().min(depth);
+        if got <= 0.0 {
+            return [0.0; 2];
+        }
+        let flow = self.flow.min(got);
+        let push = if flow > 0.0 { self.push * flow / self.flow } else { 0.0 };
+        self.flow -= flow;
+        self.push -= push;
+        self.lose(got - flow);
+        [got, push / got]
+    }
+
+    /// Takes away the share `part` of what cannot hold on where the snow beside it lies `steep` px lower. Loose snow holds `lim` px.
+    fn let_go(&mut self, steep: f32, lim: f32, part: f32) -> f32 {
         if steep <= lim {
             return 0.0;
         }
-        let loose = ((steep - lim * STOP) * 0.3).min(self.rest - self.firm);
-        let packed = ((steep - lim * HOLD) * 0.3).min(self.rest);
+        let loose = ((steep - lim * STOP) * part).min(self.rest - self.firm);
+        let packed = ((steep - lim * HOLD) * part).min(self.rest);
         let got = loose.max(packed);
         // Without a smallest amount, a trickle would go on forever.
-        if got < 0.03 {
+        if got < 0.1 * part {
             return 0.0;
         }
         self.lose(got);
@@ -70,6 +100,14 @@ impl Col {
 
 /// What went over one end of a pile: square px of snow, and that times its speed.
 pub type Spill = [f32; 2];
+
+/// The cursor as the snow feels it: something round that moves. `x` counts from the left end of the pile, `up` from its base.
+pub struct Blade {
+    pub x: f32,
+    pub up: f32,
+    pub size: f32,
+    pub vel: [f32; 2],
+}
 
 pub struct Pile {
     cols: Vec<Col>,
@@ -81,6 +119,10 @@ pub struct Pile {
     pub high: f32,
     /// Snow can slide off the ends, as on a window
     open: bool,
+    /// The slope loose snow held in the last step
+    slope: f32,
+    /// Seconds for which snow still goes over the ends after something pushed it
+    stir: f32,
     /// Something may still change by itself
     live: bool,
     /// The columns that may have snow sliding over them
@@ -93,7 +135,7 @@ pub struct Pile {
 impl Pile {
     pub fn new(width: f32, cell: f32, open: bool, seed: f32) -> Pile {
         let n = (width / cell).ceil().max(1.0) as usize;
-        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
+        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, slope: 1.0, stir: 0.0, live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
     }
 
     pub fn len(&self) -> usize {
@@ -120,6 +162,11 @@ impl Pile {
         !self.flows.is_empty()
     }
 
+    /// Has something pushed the snow lately? If not, nothing goes over the ends: snow that only falls stays where it is.
+    pub fn stirred(&self) -> bool {
+        self.stir > 0.0
+    }
+
     /// The columns between two distances from the left end.
     pub fn span(&self, from: f32, to: f32) -> Range<usize> {
         let col = |x: f32| (x / self.cell).max(0.0) as usize;
@@ -129,7 +176,13 @@ impl Pile {
     /// The deepest column `i` may get. It rolls gently so full piles look like drifts, not like a shelf.
     fn cap(&self, i: usize, max: f32) -> f32 {
         let x = i as f32 * self.cell;
-        max * (0.78 + 0.13 * (x * 0.011 + self.seed * 6.0).sin() + 0.09 * (x * 0.029 + self.seed * 17.0).sin())
+        let deep = max * (0.78 + 0.13 * (x * 0.011 + self.seed * 6.0).sin() + 0.09 * (x * 0.029 + self.seed * 17.0).sin());
+        if !self.open || deep <= 0.0 {
+            return deep;
+        }
+        // A round shoulder at each end, no steeper than loose snow can stand
+        let end = (i.min(self.len() - 1 - i) as f32 + 0.5) * self.cell;
+        deep * (1.0 - (-0.8 * self.slope * end / deep).exp())
     }
 
     /// Remembers that snow slides over column `i`.
@@ -176,26 +229,45 @@ impl Pile {
         }
     }
 
-    /// Leaves a landed clump lying on the pile, pixel for pixel.
-    pub fn stamp(&mut self, x: f32, s: &Sprite, max: f32) {
-        let a = (x / self.cell - s.w as f32 / 2.0).round() as isize;
+    /// Leaves a landed clump lying on the pile, pixel for pixel. A pixel is `px` px big.
+    pub fn stamp(&mut self, x: f32, s: &Sprite, px: f32, max: f32) {
+        let left = (x / px - s.w as f32 / 2.0).round() * px;
         for (k, &n) in s.cols.iter().enumerate() {
-            let i = (a + k as isize) as usize;
-            if i < self.len() && self.top(i) < self.cap(i, max) {
-                self.cols[i].rest += n as f32 * self.cell;
+            let from = left + k as f32 * px;
+            for i in self.span(from, from + px) {
+                let (a, b) = (i as f32 * self.cell, (i + 1) as f32 * self.cell);
+                let part = (b.min(from + px) - a.max(from)).max(0.0) / self.cell;
+                if self.top(i) < self.cap(i, max) {
+                    self.cols[i].rest += n as f32 * px * part;
+                }
             }
         }
         self.live = true;
     }
 
-    /// A lump hits the pile: it bursts to both sides and takes some of the loose snow under it along.
-    pub fn splash(&mut self, x: f32, wide: f32, vol: f32, [vx, vy]: [f32; 2]) {
-        for (i, part, side) in self.mound(x, wide) {
-            let c = &mut self.cols[i];
-            let dug = (c.rest - c.firm) * 0.25 * (1.0 - side * side).max(0.0);
-            c.lose(dug);
-            c.join(dug + vol * part / self.cell, vx * 0.4 + vy * 0.35 * side);
-            self.note(i);
+    /// Powder settles around `x`, without a limit: more than the pile may hold sinks in later.
+    pub fn sprinkle(&mut self, x: f32, wide: f32, vol: f32) {
+        for (i, part, _) in self.mound(x, wide) {
+            self.cols[i].rest += vol * part / self.cell;
+            self.live = true;
+        }
+    }
+
+    /// `vol` square px of snow come down at `x` and slide on at `speed`. They take some of the loose snow there along.
+    pub fn pour(&mut self, x: f32, vol: f32, speed: f32) {
+        let at = x / self.cell - 0.5;
+        for (k, part) in [(at.floor(), 1.0 - at.rem_euclid(1.0)), (at.floor() + 1.0, at.rem_euclid(1.0))] {
+            // Next to the last column, all of it lands on that one.
+            let i = if (-1.0..0.0).contains(&k) { 0 } else { k as usize };
+            let i = if i == self.len() { i - 1 } else { i };
+            if k >= -1.0 && i < self.len() && part > 0.0 {
+                let (c, got) = (&mut self.cols[i], vol * part / self.cell);
+                let dug = ((c.rest - c.firm) * 0.2).min(got);
+                c.lose(dug);
+                c.join(dug + got, speed);
+                self.note(i);
+                self.stir = STIR;
+            }
         }
     }
 
@@ -216,57 +288,81 @@ impl Pile {
         }
         self.flows = 0..self.len();
         self.live = true;
+        self.stir = STIR;
     }
 
-    /// Wind drags up to `depth` px of loose snow along the surface.
-    pub fn drift(&mut self, speed: f32, depth: f32) {
-        for c in &mut self.cols {
+    /// Wind drags loose snow along the surface. `wind` tells for each place how fast, and how many px deep it reaches.
+    pub fn drift(&mut self, wind: impl Fn(f32) -> [f32; 2]) {
+        for i in 0..self.len() {
+            let [speed, depth] = wind(i as f32 * self.cell);
+            let c = &mut self.cols[i];
             let got = depth.min(c.rest - c.firm);
-            c.lose(got);
-            c.join(got, speed);
+            if got > 0.0 {
+                c.lose(got);
+                c.join(got, speed);
+                self.note(i);
+                self.stir = STIR;
+            }
         }
-        self.flows = 0..self.len();
-        self.live = true;
     }
 
-    /// Shoves the snow of column `i` between `low` and `high` px along at `speed`. The share `fly` of it takes off instead,
-    /// and so does everything higher up: a heap cannot outgrow what pushes it. Returns how much snow that is.
-    pub fn plow(&mut self, i: usize, low: f32, high: f32, speed: f32, fly: f32) -> f32 {
-        let c = &mut self.cols[i];
-        let got = (c.top().min(high) - low).max(0.0);
-        let gone = (c.top() - high).max(0.0) + got * fly;
-        let left = c.rest.min(low);
-        c.lose(c.rest - left);
-        (c.flow, c.push) = (c.flow.min((low - left).max(0.0)), 0.0);
-        c.join(got * (1.0 - fly), speed);
-        self.note(i);
-        gone * self.cell
+    /// The blade moves on for `dt` seconds. It loosens the snow in its way and drives it along and out to both sides, which leaves
+    /// a groove whose walls can stand. Returns how much snow it throws into the air.
+    pub fn plow(&mut self, b: &Blade, slope: f32, dt: f32) -> f32 {
+        let fast = b.vel[0].hypot(b.vel[1]);
+        // However fast it goes, it has hold of the snow after about half its own size.
+        let grab = 1.0 - (-fast * dt / (0.45 * b.size)).exp();
+        let hold = 1.0 - (-dt / 0.016).exp();
+        let fly = ((fast - 350.0) / 4500.0).clamp(0.0, 0.16) * grab;
+        let mut thrown = 0.0;
+        for i in self.span(b.x - 3.0 * b.size, b.x + 3.0 * b.size) {
+            let side = ((i as f32 + 0.5) * self.cell - b.x) / b.size;
+            let low = (b.up - b.size + slope * b.size * ((side * side + 0.6).sqrt() - 0.775)).max(0.0);
+            let c = &mut self.cols[i];
+            let over = (c.top() - low).min(2.5 * b.size);
+            if over <= 0.0 {
+                continue;
+            }
+            let got = (over - c.flow).clamp(0.0, c.rest) * grab;
+            c.lose(got);
+            c.join(got, 0.0);
+            // It holds the wave ahead of it together. What heaps up higher goes over it and stays behind.
+            let ahead = side * b.vel[0] > 0.0;
+            let near = 1.0 / (1.0 + if ahead { side / 2.5 } else { side }.powi(4));
+            let carried = hold * near * (over / c.flow.max(0.01)).min(1.0);
+            let speed = b.vel[0] + side * near * (90.0 + b.vel[1].abs() * 0.5 + b.vel[0].abs() * 0.2);
+            c.push += (speed * c.flow - c.push) * carried;
+            thrown += c.take(c.flow * fly / (1.0 + side.powi(4)))[0] * self.cell;
+            self.note(i);
+            self.stir = STIR;
+        }
+        thrown
     }
 
     /// Removes up to `depth` px from each column and returns how much snow that was.
     pub fn take(&mut self, cols: Range<usize>, depth: f32) -> f32 {
         self.live = true;
-        let one = |c: &mut Col| {
-            let got = c.top().min(depth);
-            let flow = c.flow.min(got);
-            if flow > 0.0 {
-                c.push *= 1.0 - flow / c.flow;
-                c.flow -= flow;
-            }
-            c.lose(got - flow);
-            got
-        };
-        self.cols[cols].iter_mut().map(one).sum::<f32>() * self.cell
+        self.cols[cols].iter_mut().map(|c| c.take(depth)[0]).sum::<f32>() * self.cell
     }
 
-    /// One physics step. `slope` is the steepest that loose snow can hold, in px down per px sideways.
+    /// Removes up to `depth` px from each column, in one piece. Returns how high the lower and the upper edge of that piece lay.
+    pub fn lift(&mut self, cols: Range<usize>, depth: f32) -> Vec<[f32; 2]> {
+        self.live = true;
+        self.cols[cols].iter_mut().map(|c| (c.top(), c.take(depth)[0])).map(|(top, got)| [top - got, top]).collect()
+    }
+
+    /// Moves everything on by `dt` seconds. `slope` is the steepest that loose snow can hold, in px down per px sideways.
     /// Returns what went over the left and the right end.
-    pub fn step(&mut self, slope: f32, scale: f32) -> [Spill; 2] {
+    pub fn step(&mut self, dt: f32, slope: f32, scale: f32) -> [Spill; 2] {
         let mut off = [[0.0; 2]; 2];
+        (self.slope, self.stir) = (slope, self.stir - dt);
         if self.live {
-            self.live = self.topple(slope * self.cell, scale, &mut off);
+            self.live = self.topple(dt, slope * self.cell, scale, &mut off);
+            self.live |= self.round(dt, scale);
             if self.sliding() {
-                self.slide(slope, scale, &mut off);
+                self.slide(dt, slope, scale, &mut off);
+                self.shave((slope * 1.35).min(2.5) * self.cell, scale);
+                self.dome(dt, scale);
                 self.live = true;
             }
         }
@@ -274,9 +370,10 @@ impl Pile {
     }
 
     /// Where it is too steep the upper column lets go, and where it is deep it sags. Returns whether there is more to do.
-    fn topple(&mut self, lim: f32, scale: f32, off: &mut [Spill; 2]) -> bool {
+    fn topple(&mut self, dt: f32, lim: f32, scale: f32, off: &mut [Spill; 2]) -> bool {
         let (n, mut more) = (self.len(), false);
-        let (creep, sag) = ((25.0 * TICK * (scale / self.cell).powi(2)).min(0.3), SAG * scale * lim);
+        let (creep, sag) = ((25.0 * dt * (scale / self.cell).powi(2)).min(0.3), SAG * scale * lim);
+        let (part, grind) = (within(dt, 0.3), within(dt, 0.2));
         // Going back and forth keeps the snow from favouring one side.
         self.flip = !self.flip;
         for k in 1..n {
@@ -285,7 +382,7 @@ impl Pile {
                 // Snow that slides over loose bumps grinds them down.
                 let d = self.cols[i - 1].rest - self.cols[i].rest;
                 let (up, down) = if d > 0.0 { (i - 1, i) } else { (i, i - 1) };
-                let got = (d.abs() * 0.2).min(self.cols[up].rest - self.cols[up].firm);
+                let got = (d.abs() * grind).min(self.cols[up].rest - self.cols[up].firm);
                 self.cols[up].rest -= got;
                 self.cols[down].rest += got;
             }
@@ -295,7 +392,7 @@ impl Pile {
             if steep * self.cols[up].rest <= sag && steep <= lim {
                 continue;
             }
-            let got = self.cols[up].let_go(steep, lim);
+            let got = self.cols[up].let_go(steep, lim, part);
             if got > 0.0 {
                 self.cols[down].join(got, side * scale);
                 self.note(down);
@@ -314,7 +411,7 @@ impl Pile {
         if self.open {
             for (end, i) in [0, n - 1].into_iter().enumerate() {
                 let steep = self.cols[i].rest;
-                let got = self.cols[i].let_go(steep, lim) * self.cell;
+                let got = self.cols[i].let_go(steep, lim, part) * self.cell;
                 off[end][0] += got;
                 off[end][1] += got * KICK * scale * (end as f32 * 2.0 - 1.0);
                 more |= got > 0.0;
@@ -323,10 +420,32 @@ impl Pile {
         more
     }
 
+    /// Wears down sharp crests and fills sharp hollows in snow that lies still. Returns whether there is more to do.
+    fn round(&mut self, dt: f32, scale: f32) -> bool {
+        // From one column to the next a circle bends away by `lim` px.
+        let lim = self.cell.powi(2) / (2.0 * ROUND * scale);
+        let (part, mut more) = (within(dt, 0.5), false);
+        for i in 1..self.len().saturating_sub(1) {
+            let bend = self.cols[i].rest - (self.cols[i - 1].rest + self.cols[i + 1].rest) / 2.0;
+            let over = bend.abs() - lim;
+            if over < 0.05 {
+                continue;
+            }
+            for side in [i - 1, i + 1] {
+                let (from, to) = if bend > 0.0 { (i, side) } else { (side, i) };
+                let got = (over * part / 2.0).min(self.cols[from].rest);
+                self.cols[from].lose(got);
+                self.cols[to].rest += got;
+            }
+            more = true;
+        }
+        more
+    }
+
     /// Moves the sliding snow: slopes pull it, friction slows it down, and what gets too slow comes to rest.
-    fn slide(&mut self, slope: f32, scale: f32, off: &mut [Spill; 2]) {
+    fn slide(&mut self, dt: f32, slope: f32, scale: f32, off: &mut [Spill; 2]) {
         let (n, cell) = (self.len() as isize, self.cell);
-        let (pull, grip) = (PULL * scale * TICK, slope * STOP);
+        let (pull, grip) = (PULL * scale * dt, slope * STOP);
         // Looking a few px to both sides keeps single bumps from steering a slide.
         let w = (5.0 * scale / cell).ceil() as isize;
         let from = take(&mut self.flows);
@@ -343,19 +462,22 @@ impl Pile {
             };
             let down = ((top(i as isize - w) - top(i as isize + w)) / (2.0 * w as f32 * cell)).clamp(-4.0, 4.0);
             let v = c.push / c.flow + down * pull;
-            self.cols[i].push = (v.abs() - grip * pull).max(0.0).copysign(v) / (1.0 + v.abs() / (DRAG * scale));
+            self.cols[i].push = c.flow * (v.abs() - grip * pull).max(0.0).copysign(v) / (1.0 + v.abs() * dt / (BRAKE * scale));
         }
         for i in from {
-            let (flow, v) = (take(&mut self.cols[i].flow), take(&mut self.cols[i].push));
+            let (flow, push) = (take(&mut self.cols[i].flow), take(&mut self.cols[i].push));
             if flow <= 0.0 {
                 continue;
             }
-            // Snow spreads over this many columns as it goes, more so when fast, or it would bunch up into needles.
-            let wide = 1.0 + (6.0 * scale + v.abs() * TICK * 0.3) / cell;
-            let from = i as f32 + 0.5 + v * TICK / cell - wide / 2.0;
+            // It arrives spread over this many columns, more of them when it is fast.
+            let v = push / flow;
+            let wide = (1.0 + 24.0 * (SPREAD * scale + 0.35 * v.abs()) * scale * dt / (cell * cell)).sqrt();
+            // Counted from column `i`: numbers for the whole pile are too coarse and would lose snow.
+            let from = 0.5 + v * dt / cell - wide / 2.0;
             let to = from + wide;
             for k in from.floor() as isize..to.ceil() as isize {
                 let part = (to.min(k as f32 + 1.0) - from.max(k as f32)) / wide * flow;
+                let k = i as isize + k;
                 let inside = (0..n).contains(&k);
                 if !inside && self.open {
                     let end = &mut off[(k > 0) as usize];
@@ -369,15 +491,74 @@ impl Pile {
                 self.note(k as usize);
             }
         }
+        let still = [0.05, 0.6].map(|p| within(dt, p));
         for i in self.flows.clone() {
             let ([flow, push], c) = (take(&mut self.next[i]), &mut self.cols[i]);
             if flow <= 0.0 {
                 continue;
             }
             // The slower it gets, the more of it comes to rest. All at once would freeze single columns into needles.
-            let part = if flow < 0.02 { 1.0 } else { (1.0 - (push / flow).abs() / (50.0 * scale)).clamp(0.05, 0.6) };
+            let slow = (1.0 - (push / flow).abs() / (50.0 * scale)).max(0.0);
+            let part = if flow < 0.02 { 1.0 } else { still[0] + (still[1] - still[0]) * slow };
             c.rest += flow * part;
             [c.flow, c.push] = [flow, push].map(|v| v * (1.0 - part));
+        }
+        // Moving snow behaves a little like water: its surface evens out.
+        let even = EVEN * scale * scale * dt / (cell * cell);
+        let passes = (even * 4.0).ceil().min(6.0);
+        for _ in 0..passes as usize {
+            for i in self.flows.start.max(1)..self.flows.end {
+                let d = self.cols[i - 1].top() - self.cols[i].top();
+                let (up, down) = if d > 0.0 { (i - 1, i) } else { (i, i - 1) };
+                let c = &mut self.cols[up];
+                let got = (d.abs() * (even / passes).min(0.25)).min(c.flow);
+                let [got, speed] = c.take(got);
+                if got > 0.0 {
+                    self.cols[down].join(got, speed);
+                    self.note(down);
+                }
+            }
+        }
+    }
+
+    /// Where snow is on the move, nothing may stand steeper than `lim` px from column to column. This is what keeps spikes from growing.
+    fn shave(&mut self, lim: f32, scale: f32) {
+        let (from, to) = (self.flows.start.max(1), (self.flows.end + 1).min(self.len()));
+        for pass in 0..2 {
+            for k in from..to {
+                let i = if pass == 0 { k } else { from + to - 1 - k };
+                let d = self.cols[i - 1].top() - self.cols[i].top();
+                if d.abs() <= lim + 0.1 {
+                    continue;
+                }
+                let (up, down) = if d > 0.0 { (i - 1, i) } else { (i, i - 1) };
+                let [got, speed] = self.cols[up].take((d.abs() - lim) / 2.0);
+                self.cols[down].join(got, if speed == 0.0 { KICK * scale * d.signum() } else { speed });
+                self.note(down);
+            }
+        }
+    }
+
+    /// Moving snow that heaps up to a tip rolls off it to both sides, so waves have round tops.
+    fn dome(&mut self, dt: f32, scale: f32) {
+        const W: usize = 2;
+        let lim = (W as f32 * self.cell).powi(2) / (2.0 * DOME * scale);
+        let (from, to) = (self.flows.start.max(W), (self.flows.end + W).min(self.len().saturating_sub(W)));
+        for pass in 0..(dt * 480.0).ceil().clamp(2.0, 8.0) as usize {
+            for k in from..to {
+                let i = if pass % 2 == 0 { k } else { from + to - 1 - k };
+                let over = self.cols[i].top() - (self.cols[i - W].top() + self.cols[i + W].top()) / 2.0 - lim;
+                let c = &mut self.cols[i];
+                if over <= 0.0 || c.flow <= 0.0 {
+                    continue;
+                }
+                let got = (over * 0.66).min(c.flow);
+                let [got, speed] = c.take(got);
+                for side in [i - W, i + W] {
+                    self.cols[side].join(got / 2.0, speed);
+                    self.note(side);
+                }
+            }
         }
     }
 
@@ -409,18 +590,8 @@ impl Pile {
         self.cols.resize(len, Col::default());
         self.next.resize(len, [0.0; 2]);
         self.flows = 0..len;
+        self.stir = STIR;
         self.live = true;
-    }
-
-    /// Keeps the same snow when the column width changes.
-    pub fn refit(&mut self, width: f32, cell: f32) {
-        let mut new = Pile::new(width, cell, self.open, self.seed);
-        for (i, c) in new.cols.iter_mut().enumerate() {
-            let old = self.cols.get(((i as f32 + 0.5) * cell / self.cell) as usize).copied().unwrap_or_default();
-            *c = Col { rest: old.top(), firm: old.firm, was: old.top(), ..Default::default() };
-        }
-        new.live = true;
-        *self = new;
     }
 
     /// Adds this pile to the GPU's list: the depth of every column one step ago and now.
@@ -458,7 +629,7 @@ mod tests {
     fn settle(p: &mut Pile) -> [Spill; 2] {
         let mut all = [[0.0; 2]; 2];
         for _ in 0..6000 {
-            for (sum, got) in all.iter_mut().zip(p.step(1.0, 1.0)) {
+            for (sum, got) in all.iter_mut().zip(p.step(TICK, 1.0, 1.0)) {
                 *sum = [sum[0] + got[0], sum[1] + got[1]];
             }
         }
@@ -503,14 +674,14 @@ mod tests {
     #[test]
     fn packed_snow_holds_steeper_slopes() {
         let wall = |firm: f32| {
-            let mut p = Pile::new(200.0, 2.0, false, 0.0);
-            p.cols[50..].fill(Col { rest: 20.0, firm, ..Default::default() });
+            let mut p = Pile::new(300.0, CELL, false, 0.0);
+            p.cols[50..].fill(Col { rest: 40.0, firm, ..Default::default() });
             p.live = true;
-            (0..30).for_each(|_| _ = p.step(1.0, 1.0));
-            // What is left of its upper edge after a second
-            p.at(105.0)
+            (0..30).for_each(|_| _ = p.step(TICK, 1.0, 1.0));
+            // How steep it still is after a second
+            p.cols.windows(3).map(|w| (w[2].rest - w[0].rest) / 2.0 / CELL).fold(0.0, f32::max)
         };
-        assert!(wall(20.0) > wall(0.0) + 2.0, "packed {} px, loose {} px", wall(20.0), wall(0.0));
+        assert!(wall(40.0) > wall(0.0) * 1.2 && wall(0.0) < 1.1, "packed {}, loose {}", wall(40.0), wall(0.0));
     }
 
     #[test]
@@ -533,17 +704,18 @@ mod tests {
 
     #[test]
     fn a_plow_heaps_snow_up_ahead() {
-        let (mut p, mut thrown) = (even(600.0, 1.0, false, 20.0, 13.0), 0.0);
-        for k in 0..20 {
-            for i in 100 + k * 10..120 + k * 10 {
-                thrown += p.plow(i, 5.0, 40.0, 300.0, 0.0);
+        for dt in [TICK, TICK / 4.0] {
+            let (mut p, mut thrown) = (even(900.0, 3.0, false, 20.0, 13.0), 0.0);
+            for k in 0..(1.0 / dt) as usize {
+                let blade = Blade { x: 200.0 + 400.0 * k as f32 * dt, up: 14.0, size: 17.0, vel: [400.0, 0.0] };
+                thrown += p.plow(&blade, 1.0, dt);
+                p.step(dt, 1.0, 1.0);
             }
-            p.step(1.0, 1.0);
+            settle(&mut p);
+            assert!((p.volume() + thrown - 18_000.0).abs() < 9.0, "18000 became {} and {thrown}", p.volume());
+            let depth = |a: usize, b: usize| p.cols[a / 3..b / 3].iter().map(|c| c.rest).sum::<f32>() / (b / 3 - a / 3) as f32;
+            assert!(depth(250, 450) < 14.0 && depth(600, 700) > 25.0, "behind {}, ahead {}", depth(250, 450), depth(600, 700));
         }
-        settle(&mut p);
-        assert!((p.volume() + thrown - 12_000.0).abs() < 5.0, "12000 became {} and {thrown}", p.volume());
-        let depth = |r: Range<usize>| p.cols[r.clone()].iter().map(|c| c.rest).sum::<f32>() / r.len() as f32;
-        assert!(depth(120..200) < 15.0 && depth(300..420) > 22.0, "behind {}, ahead {}", depth(120..200), depth(300..420));
     }
 
     /// Columns that slide on their own bunch up into needles, worst of all with 1 px columns.
@@ -555,9 +727,9 @@ mod tests {
             for k in 0..60 {
                 // A window's whole load comes down at once.
                 for _ in 0..if k < 10 { 10 } else { 0 } {
-                    p.splash(rng.range(100.0, 300.0), 10.0, 60.0, [0.0, 400.0]);
+                    p.pour(rng.range(100.0, 300.0), 60.0, rng.range(-150.0, 150.0));
                 }
-                p.step(1.0, 1.0);
+                p.step(TICK, 1.0, 1.0);
                 let needle = |w: &[Col]| (w[2].top() - w[0].top()).min(w[2].top() - w[4].top());
                 let worst = p.cols.windows(5).map(needle).fold(0.0, f32::max);
                 assert!(worst < if k < 30 { 5.0 + cell } else { 2.0 + cell }, "{cell} px columns: a needle of {worst} px after {k} steps");
@@ -575,13 +747,16 @@ mod tests {
     #[test]
     fn odd_calls_are_harmless() {
         let mut p = even(9.0, 3.0, true, 5.0, 2.0);
-        p.splash(-50.0, 4.0, 10.0, [0.0; 2]);
-        p.splash(500.0, 4.0, 10.0, [0.0; 2]);
+        for x in [-50.0, -0.1, 0.0, 8.99, 9.1, 500.0] {
+            p.pour(x, 10.0, 50.0);
+            p.sprinkle(x, 4.0, 10.0);
+            p.plow(&Blade { x, up: 0.0, size: 9.0, vel: [3000.0, -9000.0] }, 1.0, TICK);
+        }
         p.jolt(1e6, 3.0, 1.0);
-        p.step(1.0, 1.0);
+        p.step(TICK, 1.0, 1.0);
         for (cut, len) in [(50, 1), (-3, 4), (0, 2), (1, 9)] {
             p.reshape(cut, len);
-            p.step(1.0, 1.0);
+            p.step(TICK, 1.0, 1.0);
             assert_eq!(p.len(), len);
         }
         assert!(p.volume().is_finite());

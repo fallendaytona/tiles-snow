@@ -2,7 +2,7 @@
 
 use crate::audio::Ears;
 use crate::desktop::{self, Desktop, Monitor};
-use crate::gfx::{Frame, Gfx, MAX_WINS, Overlay};
+use crate::gfx::{Frame, Gfx, MAX_PILES, MAX_WINS, Overlay};
 use crate::settings::Settings;
 use crate::snow::{INSET, Music, Rect, TICK, World};
 use crate::sprites::{rgb, snap};
@@ -76,7 +76,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
     let mut frame: Box<Frame> = Box::new(unsafe { std::mem::zeroed() });
     let (mut flakes, mut depths, mut sent) = (vec![], vec![], vec![]);
     let (mut version, mut seed) = (None, None);
-    let mut last = Instant::now();
+    // When the last physics step was, how many times `play` runs before the next one, and how often it did
+    let (mut last, mut steps, mut played) = (Instant::now(), 1, 1);
     let mut scanned: Option<Instant> = None;
     let mut dragged = last;
     // What `follow` said just before the last frame was drawn
@@ -126,7 +127,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
                 _ = unsafe { SetWindowDisplayAffinity(o.hwnd, if on(cfg.capture) { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
                 overlays.push(o);
             }
-            world.set_screens(&cfg, &monitors.iter().map(|m| (m.area, floor(m))).collect::<Vec<_>>());
+            world.set_screens(&monitors.iter().map(|m| (m.area, floor(m))).collect::<Vec<_>>());
             world.screens.iter_mut().for_each(|s| s.hidden = true);
             due = vec![true; overlays.len()];
             fresh = vec![true; overlays.len()];
@@ -175,7 +176,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         }
         let wanted: Vec<usize> = (0..overlays.len()).filter(|&i| due[i] && !world.screens[i].hidden).collect();
         let ready: Vec<HANDLE> = wanted.iter().map(|&i| overlays[i].ready).collect();
-        let ms = if !seen { 250 } else { ((TICK - last.elapsed().as_secs_f32()).max(0.0) * 1000.0) as u32 + 1 };
+        let next = if played < steps { played as f32 / steps as f32 * TICK } else { TICK };
+        let ms = if !seen { 250 } else { ((next - last.elapsed().as_secs_f32()).max(0.0) * 1000.0) as u32 + 1 };
         let woke = unsafe { MsgWaitForMultipleObjectsEx(Some(&ready), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if woke == WAIT_FAILED {
             // Never expected, but without this the loop would run at full speed.
@@ -184,15 +186,32 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         // Worked out after the wait, so a frame never has to show a moment the physics has not reached.
         let mut late = last.elapsed().as_secs_f32();
         if !seen || late > 0.25 {
-            last = Instant::now();
+            (last, late) = (Instant::now(), 0.0);
         }
-        while seen && (TICK..=0.25).contains(&late) {
-            late -= TICK;
-            last += Duration::from_secs_f32(TICK);
+        if !seen {
+            continue;
+        }
+        loop {
             let mut cursor = POINT::default();
             _ = unsafe { GetCursorPos(&mut cursor) };
-            let music = ears.as_mut().map_or(Music::default(), Ears::step);
-            world.tick(&cfg, &mut desk.wins, &desktop::dropped, [cursor.x as f32, cursor.y as f32], music);
+            let cursor = [cursor.x as f32, cursor.y as f32];
+            let part = TICK / steps as f32;
+            if played == steps {
+                if late < TICK {
+                    break;
+                }
+                late -= TICK;
+                last += Duration::from_secs_f32(TICK);
+                let music = ears.as_mut().map_or(Music::default(), Ears::step);
+                world.tick(&cfg, &mut desk.wins, &desktop::dropped, cursor, music);
+                (steps, played) = (world.steps(), 0);
+                continue;
+            }
+            if late < played as f32 * part {
+                break;
+            }
+            world.play(&cfg, &desk.wins, cursor, part);
+            played += 1;
             world.depths(&mut depths);
             // In most steps nothing lands and nothing slides.
             if depths != sent {
@@ -212,7 +231,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         }
         // Windows are read again right before drawing, so piles stick to the ones being dragged.
         followed = Some(desk.follow());
-        let glide = (last.elapsed().as_secs_f32() / TICK).min(1.0);
+        let since = last.elapsed().as_secs_f32() / TICK;
+        let glide = [since.min(1.0), (since * steps as f32 - (played as f32 - 1.0)).clamp(0.0, 1.0)];
         let piles = compose(world, &desk, &cfg, i, glide, &mut frame);
         // Piles stick closest to a window being dragged when every refresh is used.
         let rate = [60.0, 120.0, f32::MAX][cfg.fps as usize];
@@ -224,7 +244,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
 }
 
 /// Fills in what the shaders need to know about this frame. Returns how many piles to draw.
-fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: f32, f: &mut Frame) -> u32 {
+/// `glide` tells how far it is between the last two steps, for the flakes and for all else.
+fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: [f32; 2], f: &mut Frame) -> u32 {
     let s = &world.screens[i];
     let (left, top) = (s.rect.l, s.rect.t);
     let color = |c: f32| {
@@ -232,8 +253,9 @@ fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: f32, 
         [r, g, b, 1.0]
     };
     f.to_ndc = [2.0 / s.rect.width(), -2.0 / (s.floor - top)];
-    f.glide = glide;
+    [f.glide, f.fine] = glide;
     f.cell = s.ground.cell;
+    f.px = world.pixel(cfg);
     f.win_count = s.wins.len() as u32;
     f.pixels = cfg.pixels as u32;
     f.shade = cfg.shade / 100.0;
@@ -257,6 +279,12 @@ fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: f32, 
         }
     }
     add(&s.ground, left, s.floor, 0);
+    for p in world.pieces(glide[1]).take(MAX_PILES - n) {
+        let in_front = s.wins.partition_point(|&k| k < p.z);
+        f.pile[n] = [p.pos[0] - left, p.pos[1] - top, p.high, in_front as f32];
+        f.span[n] = [p.offset, p.len, (p.seed * 9999.0) as u32, 1];
+        n += 1;
+    }
     n as u32
 }
 
@@ -265,6 +293,7 @@ mod tests {
     use super::*;
     use crate::settings::PRESETS;
     use crate::snow::Win;
+    use std::f32::consts::{PI, TAU};
     use std::fs;
 
     /// Draws the snow over a made-up desktop with plain windows on it. BGRA.
@@ -275,7 +304,7 @@ mod tests {
         world.flakes(cfg, 0, &mut flakes);
         gfx.set_sprites(world.sprites()).unwrap();
         gfx.set_depths(&depths).unwrap();
-        let piles = compose(world, desk, cfg, 0, 1.0, &mut frame);
+        let piles = compose(world, desk, cfg, 0, [1.0; 2], &mut frame);
         let (r, floor) = (world.screens[0].rect, world.screens[0].floor);
         let snow = gfx.picture(Rect { b: floor, ..r }, &flakes, &frame, piles);
         let wide = r.width() as usize;
@@ -311,66 +340,99 @@ mod tests {
         for (name, changes) in PRESETS {
             let cfg = Settings { gusts: 0.0, music: 0.0, ..Settings::preset(changes) };
             let mut world = World::new(&cfg, 3, 1.0);
-            world.set_screens(&cfg, &[(Rect { l: 0.0, t: 0.0, r: 1920.0, b: 1080.0 }, 1032.0)]);
+            world.set_screens(&[(Rect { l: 0.0, t: 0.0, r: 1920.0, b: 1080.0 }, 1032.0)]);
             let mut desk = Desktop::default();
             desk.wins = vec![win(1, 930.0, 450.0, 1700.0, 930.0), win(2, 240.0, 285.0, 1140.0, 810.0)];
             world.screens[0].wins = vec![0, 1];
             for _ in 0..(150.0 / TICK) as usize {
-                world.tick(&cfg, &mut desk.wins, &|_| true, [-900.0; 2], Music::default());
+                world.whole(&cfg, &mut desk.wins, &|_| true, &|_| [-900.0; 2], Music::default());
             }
             fs::write(format!("{out}/{name}_1920x1080.bgra"), shoot(&mut gfx, &mut world, &desk, &cfg)).unwrap();
         }
     }
 
-    /// The same for piles in motion: each file shows one scene as a stack of moments.
+    /// The same for piles in motion: each file shows one scene as a stack of moments. Also tells how rough the snow got at worst.
     #[test]
     #[ignore = "writes pictures"]
     fn films() {
-        const AT: [f32; 8] = [0.0, 0.1, 0.2, 0.3, 0.45, 0.7, 1.2, 3.0];
         let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
-        let mut gfx = Gfx::new().unwrap();
-        for (look, pixels, px_size) in [("smooth", 0.0, 4.0), ("8bit", 1.0, 4.0), ("24bit", 2.0, 1.0)] {
-            let cfg = Settings { pixels, px_size, amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
-            // What the window or the cursor does after `t` seconds, and the part of the screen to show
-            type Move = fn(f32) -> [f32; 2];
-            let still: Move = |_| [0.0; 2];
-            let drag: Move = |t| [200.0 * (1.0 - (t.min(0.4) / 0.4 * std::f32::consts::PI).cos()), 0.0];
-            let flick: Move = |t| [0.0, -60.0 * (1.0 - (t.min(0.15) / 0.15 * std::f32::consts::PI).cos())];
-            let sweep: Move = |t| [250.0 + 500.0 * (t.min(0.7) / 0.7), 385.0];
-            let away: Move = |_| [-900.0; 2];
-            for (name, path, cursor, rows) in [("drag", drag, away, 130..260), ("flick", flick, away, 10..230), ("plow", still, sweep, 330..420), ("close", still, away, 170..420)] {
-                let mut world = World::new(&cfg, 3, 1.0);
-                world.set_screens(&cfg, &[(Rect { l: 0.0, t: 0.0, r: 1000.0, b: 420.0 }, 410.0)]);
-                let mut desk = Desktop::default();
-                desk.wins = vec![win(2, 200.0, 200.0, 620.0, 330.0)];
-                world.screens[0].wins = vec![0];
-                let fast = Settings { amount: 3000.0, speed: 400.0, build: 200.0, ..cfg.clone() };
-                for (cfg, seconds) in [(&fast, 60.0), (&cfg, 40.0)] {
-                    for _ in 0..(seconds / TICK) as usize {
-                        world.tick(cfg, &mut desk.wins, &|_| true, cursor(0.0).map(|v| v - 2000.0), Music::default());
+        type Path = fn(f32) -> [f32; 2];
+        let (still, away): (Path, Path) = (|_| [0.0; 2], |_| [-900.0; 2]);
+        let drag: Path = |t| [200.0 * (1.0 - (t.min(0.4) / 0.4 * PI).cos()), 0.0];
+        let flick: Path = |t| [0.0, -60.0 * (1.0 - (t.min(0.15) / 0.15 * PI).cos())];
+        let plow: Path = |t| [250.0 + 500.0 * (t.min(0.7) / 0.7), 385.0];
+        // A hand that scrubs to and fro, then leaves
+        let scrub: Path = |t| if t < 2.0 { [500.0 + 330.0 * (t * 0.8 * TAU).sin(), 380.0 + 14.0 * (t * 2.3 * TAU).sin()] } else { [500.0, 380.0 - 900.0 * (t - 2.0)] };
+        let circles: Path = |t| if t < 2.0 { [500.0 + 60.0 * (t * 1.5 * TAU).cos(), 372.0 + 34.0 * (t * 1.5 * TAU).sin()] } else { [560.0, 372.0 - 900.0 * (t - 2.0)] };
+        // What the window and the cursor do after `t` seconds, the part of the screen to show, and when
+        let short: &[f32] = &[0.0, 0.1, 0.2, 0.3, 0.45, 0.7, 1.2, 3.0];
+        let long: &[f32] = &[0.0, 0.15, 0.3, 0.5, 0.8, 1.2, 1.7, 2.0, 2.3, 4.0];
+        let scenes = [
+            ("drag", drag, away, 130..260, short),
+            ("flick", flick, away, 10..230, short),
+            ("plow", still, plow, 310..412, short),
+            ("scrub", still, scrub, 320..412, long),
+            ("circles", still, circles, 310..412, long),
+            ("close", still, away, 170..412, short),
+        ];
+        let looks = [("smooth", 0.0, 2.0), ("8bit-1px", 1.0, 1.0), ("8bit-2px", 1.0, 2.0), ("8bit-4px", 1.0, 4.0), ("24bit", 2.0, 1.0)];
+        let wanted = |what: &str, name: &str| std::env::var(what).is_ok_and(|v| !v.split(',').any(|v| v == name));
+        std::thread::scope(|threads| {
+            for (look, pixels, px_size) in looks.into_iter().filter(|l| !wanted("LOOKS", l.0)) {
+                let (scenes, out) = (&scenes, &out);
+                threads.spawn(move || {
+                    let mut gfx = Gfx::new().unwrap();
+                    let cfg = Settings { pixels, px_size, amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
+                    for (name, path, cursor, rows, at) in scenes.iter().filter(|s| !wanted("SCENES", s.0)) {
+                        let mut world = World::new(&cfg, 3, 1.0);
+                        world.set_screens(&[(Rect { l: 0.0, t: 0.0, r: 1000.0, b: 420.0 }, 410.0)]);
+                        let mut desk = Desktop::default();
+                        desk.wins = vec![win(2, 200.0, 200.0, 620.0, 330.0)];
+                        world.screens[0].wins = vec![0];
+                        let fast = Settings { amount: 3000.0, speed: 400.0, build: 1600.0 / px_size.powi(2) * 0.25, ..cfg.clone() };
+                        for (cfg, seconds) in [(&fast, 60.0), (&cfg, 30.0)] {
+                            for _ in 0..(seconds / TICK) as usize {
+                                world.whole(cfg, &mut desk.wins, &|_| true, &|_| [-900.0; 2], Music::default());
+                            }
+                        }
+                        let (home, mut strip, mut next) = (desk.wins[0].rect, vec![], 0);
+                        let (mut spike, mut jump, mut rough) = (0.0f32, 0.0f32, vec![]);
+                        let line = |w: &World| (0..1000).map(|x| w.screens[0].ground.at(x as f32)).collect::<Vec<_>>();
+                        let mut old = line(&world);
+                        for k in 0..=(at.last().unwrap() / TICK) as usize + 1 {
+                            let t = k as f32 * TICK;
+                            if next < at.len() && t >= at[next] - 0.001 {
+                                let all = shoot(&mut gfx, &mut world, &desk, &cfg);
+                                strip.extend_from_slice(&all[rows.start * 4000..rows.end * 4000]);
+                                strip.extend([90u8; 4000 * 2]);
+                                next += 1;
+                            }
+                            if *name == "close" {
+                                desk.wins.clear();
+                                world.screens[0].wins.clear();
+                            }
+                            for w in &mut desk.wins {
+                                let [x, y] = path(t + TICK);
+                                w.rect = Rect { l: home.l + x, t: home.t + y, r: home.r + x, b: home.b + y };
+                            }
+                            world.tick(&cfg, &mut desk.wins, &|_| true, cursor(t), Music::default());
+                            let n = world.steps();
+                            for k in 0..n {
+                                let part = TICK / n as f32;
+                                world.play(&cfg, &desk.wins, cursor(t + k as f32 * part), part);
+                                world.depths(&mut vec![]);
+                                let now = line(&world);
+                                spike = (10..990).map(|x| (now[x] - now[x - 6]).min(now[x] - now[x + 6])).fold(spike, f32::max);
+                                jump = now.iter().zip(&old).map(|(a, b)| (a - b).abs() * 4.0 / (4 / n) as f32).fold(jump, f32::max) ;
+                                rough.push((10..990).map(|x| (now[x - 6] - 2.0 * now[x] + now[x + 6]).abs()).sum::<f32>() / 980.0);
+                                old = now;
+                            }
+                        }
+                        println!("{name:8} {look:9} spike {spike:5.1} px, roughness {:.2}, most in one step {:.1} px", rough.iter().sum::<f32>() / rough.len() as f32, jump / 4.0);
+                        fs::write(format!("{out}/{name}-{look}_1000x{}.bgra", strip.len() / 4000), strip).unwrap();
                     }
-                }
-                let (home, mut strip, mut next) = (desk.wins[0].rect, vec![], 0);
-                for k in 0..=(3.0 / TICK) as usize + 1 {
-                    let t = k as f32 * TICK;
-                    if next < AT.len() && t >= AT[next] - 0.001 {
-                        let all = shoot(&mut gfx, &mut world, &desk, &cfg);
-                        strip.extend_from_slice(&all[rows.start * 4000..rows.end * 4000]);
-                        strip.extend([90u8; 4000 * 2]);
-                        next += 1;
-                    }
-                    if name == "close" {
-                        desk.wins.clear();
-                        world.screens[0].wins.clear();
-                    }
-                    for w in &mut desk.wins {
-                        let [x, y] = path(t + TICK);
-                        w.rect = Rect { l: home.l + x, t: home.t + y, r: home.r + x, b: home.b + y };
-                    }
-                    world.tick(&cfg, &mut desk.wins, &|_| true, cursor(t), Music::default());
-                }
-                fs::write(format!("{out}/{name}-{look}_1000x{}.bgra", strip.len() / 4000), strip).unwrap();
+                });
             }
-        }
+        });
     }
 }
