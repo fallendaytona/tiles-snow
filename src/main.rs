@@ -1,0 +1,456 @@
+//! Snow Window: snow falls over the desktop and piles up on open windows.
+//! This file is the part around the snow: the menu window, the icon next to the clock, starting and stopping.
+#![windows_subsystem = "windows"]
+#![allow(unsafe_op_in_unsafe_fn)]
+
+mod audio;
+mod desktop;
+mod gfx;
+mod panel;
+mod settings;
+mod snow;
+mod sprites;
+mod stage;
+
+use panel::{Act, H, Key, Panel, TITLE, W};
+use settings::Settings;
+use stage::SHARED;
+use std::cell::RefCell;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Instant, SystemTime};
+use windows::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, Power::*, ProcessStatus::*, Registry::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+use windows::core::{Error, PCWSTR, Result, w};
+
+const CLASS: PCWSTR = w!("SnowWindowMenu");
+/// Sent by a second copy of the app, which then leaves
+const OPEN: u32 = WM_APP;
+/// Sent by the icon next to the clock
+const TRAY: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x2A3;
+/// The icon was chosen with the keyboard
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const READOUT: usize = 1;
+const SAVE: usize = 2;
+const SLIM: usize = 3;
+
+struct App {
+    hwnd: HWND,
+    panel: Panel,
+    /// Screen pixels per menu pixel
+    zoom: i32,
+    wheel: f32,
+    icon: HICON,
+    /// When the readout was last worked out, the frames drawn by then and the processor time used
+    seen: (Instant, u32, u64),
+}
+
+thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+
+/// Windows can call `proc` again from inside a call made below. Such a message finds the app busy and gets default handling.
+fn app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+impl App {
+    /// Hands changed settings to the snow thread, plans saving them, and repaints.
+    fn publish(&mut self) {
+        let new = &self.panel.cfg;
+        let mut live = SHARED.cfg.lock().unwrap();
+        if *live != *new {
+            let resized = live.menu_size != new.menu_size;
+            *live = new.clone();
+            drop(live);
+            SHARED.version.fetch_add(1, Relaxed);
+            unsafe { SetTimer(self.hwnd, SAVE, 800, None) };
+            if resized {
+                self.zoom = self.place(false);
+            }
+        }
+        SHARED.paused.store(!self.panel.shown, Relaxed);
+        _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+    }
+
+    fn save(&mut self) {
+        _ = unsafe { KillTimer(self.hwnd, SAVE) };
+        if let Err(e) = self.panel.cfg.save("settings") {
+            self.panel.say(format!("Could not save your settings: {e}"));
+        }
+    }
+
+    /// Sizes the menu for its monitor. `fresh` puts it in the middle of the one with the cursor.
+    fn place(&self, fresh: bool) -> i32 {
+        unsafe {
+            let (mut at, mut r) = (POINT::default(), RECT::default());
+            _ = GetCursorPos(&mut at);
+            _ = GetWindowRect(self.hwnd, &mut r);
+            let monitor = if fresh { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            _ = GetMonitorInfoW(monitor, &mut info);
+            let (mut dpi, mut _y) = (96, 96);
+            _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
+            let work = info.rcWork;
+            let fits = ((work.right - work.left) / W).min((work.bottom - work.top) / H);
+            let zoom = (((self.panel.cfg.menu_size + 1.0) * dpi as f32 / 96.0).round() as i32).clamp(1, fits.max(1));
+            let (w, h) = (W * zoom, H * zoom);
+            let (x, y) = if fresh { ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2) } else { (r.left, r.top) };
+            let (x, y) = (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top));
+            _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            zoom
+        }
+    }
+
+    fn readout(&mut self) {
+        let (now, frames, busy) = (Instant::now(), SHARED.frames.load(Relaxed), cpu_time());
+        let (then, old_frames, old_busy) = std::mem::replace(&mut self.seen, (now, frames, busy));
+        let secs = (now - then).as_secs_f64();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let mut mem = PROCESS_MEMORY_COUNTERS::default();
+        _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, size_of_val(&mem) as u32) };
+        if secs > 0.2 {
+            self.panel.stats = [
+                format!("{:.0}", frames.wrapping_sub(old_frames) as f64 / secs),
+                format!("{:.1}%", (busy - old_busy) as f64 / 1e7 / secs / cores * 100.0),
+                format!("{} MB", mem.WorkingSetSize >> 20),
+            ];
+        }
+    }
+
+    /// Puts the icon next to the clock.
+    fn tray(&self, what: NOTIFY_ICON_MESSAGE) {
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: TRAY,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        for (to, from) in icon.szTip.iter_mut().zip("Snow Window".encode_utf16()) {
+            *to = from;
+        }
+        icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        unsafe {
+            _ = Shell_NotifyIconW(what, &icon);
+            if what == NIM_ADD {
+                _ = Shell_NotifyIconW(NIM_SETVERSION, &icon);
+            }
+        }
+    }
+}
+
+/// Processor time this app has used so far, in units of 100 ns.
+fn cpu_time() -> u64 {
+    let mut t = [FILETIME::default(); 4];
+    let [a, b, kernel, user] = &mut t;
+    _ = unsafe { GetProcessTimes(GetCurrentProcess(), a, b, kernel, user) };
+    [t[2], t[3]].iter().map(|t| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64).sum()
+}
+
+const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const NAME: PCWSTR = w!("Snow Window");
+
+fn autostart() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+fn set_autostart(on: bool) -> Result<()> {
+    unsafe {
+        if !on {
+            return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME).ok();
+        }
+        let exe = std::env::current_exe().map_err(|_| Error::from_win32())?;
+        let line: Vec<u16> = format!("\"{}\" --quiet\0", exe.display()).encode_utf16().collect();
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), size_of_val(&line[..]) as u32).ok()
+    }
+}
+
+fn open_menu(h: HWND) {
+    let fresh = unsafe { !IsWindowVisible(h).as_bool() };
+    // Restored first: a minimized window has no real position.
+    _ = unsafe { ShowWindow(h, if fresh { SW_HIDE } else { SW_RESTORE }) };
+    app(|a| {
+        a.zoom = a.place(fresh);
+        a.panel.autostart = autostart();
+        a.seen = (Instant::now(), SHARED.frames.load(Relaxed), cpu_time());
+    });
+    unsafe {
+        _ = ShowWindow(h, SW_SHOW);
+        _ = SetForegroundWindow(h);
+        SetTimer(h, READOUT, 1000, None);
+    }
+}
+
+/// Carries out what a click or key in the menu asked for.
+fn finish(h: HWND, act: Option<Act>) {
+    app(|a| {
+        match act {
+            Some(Act::NewShapes) => {
+                SHARED.seed.fetch_add(1, Relaxed);
+                SHARED.version.fetch_add(1, Relaxed);
+            }
+            Some(Act::Clear) => SHARED.clear.store(true, Relaxed),
+            Some(Act::Autostart(on)) => {
+                if let Err(e) = set_autostart(on) {
+                    a.panel.say(format!("Windows did not allow that: {}", e.message()));
+                }
+                a.panel.autostart = autostart();
+            }
+            _ => {}
+        }
+        a.publish();
+    });
+    match act {
+        Some(Act::Close) => _ = unsafe { SendMessageW(h, WM_CLOSE, None, None) },
+        Some(Act::Quit) => _ = unsafe { DestroyWindow(h) },
+        _ => {}
+    }
+}
+
+/// The menu that opens from the icon next to the clock.
+fn tray_menu(h: HWND) {
+    let Some((bit24, shown)) = app(|a| (a.panel.cfg.bit24 > 0.5, a.panel.shown)) else { return };
+    let tick = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        _ = AppendMenuW(menu, MF_STRING, 1, w!("Customize..."));
+        _ = AppendMenuW(menu, tick(bit24), 2, w!("24-bit mode"));
+        _ = AppendMenuW(menu, tick(shown), 3, w!("Show snow"));
+        _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear piles"));
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        _ = AppendMenuW(menu, MF_STRING, 5, w!("Quit"));
+        _ = SetMenuDefaultItem(menu, 1, 0);
+        let mut at = POINT::default();
+        _ = GetCursorPos(&mut at);
+        // Without these two extra steps the menu would stay open when the user clicks somewhere else.
+        _ = SetForegroundWindow(h);
+        let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, h, None).0;
+        _ = PostMessageW(h, WM_NULL, None, None);
+        _ = DestroyMenu(menu);
+        match pick {
+            1 => open_menu(h),
+            2 => _ = app(|a| a.panel.cfg.bit24 = !bit24 as u8 as f32),
+            3 => _ = app(|a| a.panel.shown = !shown),
+            _ => {}
+        }
+        finish(h, match pick { 4 => Some(Act::Clear), 5 => Some(Act::Quit), _ => None });
+    }
+}
+
+unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let (lx, ly) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+    // Menu pixels, from window or screen pixels
+    let spot = |a: &App, x: i32, y: i32| (x as f32 / a.zoom as f32, y as f32 / a.zoom as f32);
+    let inside = || {
+        let mut p = POINT { x: lx, y: ly };
+        _ = ScreenToClient(h, &mut p);
+        (p.x, p.y)
+    };
+    let shift = || GetKeyState(VK_SHIFT.0 as i32) < 0;
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            app(|a| {
+                // A negative height means the first row is the top one.
+                let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: W, biHeight: -H, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let info = BITMAPINFO { bmiHeader: head, ..Default::default() };
+                SetStretchBltMode(dc, COLORONCOLOR);
+                StretchDIBits(dc, 0, 0, W * a.zoom, H * a.zoom, 0, 0, W, H, Some(a.panel.draw().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
+            });
+            _ = EndPaint(h, &ps);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        // The top edge works like a title bar, all but the close button.
+        WM_NCHITTEST => {
+            let (x, y) = inside();
+            let bar = app(|a| y < TITLE * a.zoom && x < (W - 46) * a.zoom).unwrap_or(false);
+            return LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize);
+        }
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            _ = TrackMouseEvent(&mut track);
+            app(|a| {
+                let (x, y) = spot(a, lx, ly);
+                if a.panel.point(x, y) {
+                    a.publish();
+                }
+            });
+        }
+        WM_MOUSELEAVE => {
+            app(|a| a.panel.leave());
+            _ = InvalidateRect(h, None, false);
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(h);
+            let act = app(|a| {
+                let (x, y) = spot(a, lx, ly);
+                a.panel.press(x, y)
+            });
+            finish(h, act.flatten());
+        }
+        WM_LBUTTONUP => _ = ReleaseCapture(),
+        WM_CAPTURECHANGED => {
+            app(|a| a.panel.release());
+            _ = InvalidateRect(h, None, false);
+        }
+        WM_RBUTTONDOWN => {
+            app(|a| {
+                let (x, y) = spot(a, lx, ly);
+                a.panel.right_click(x, y);
+                a.publish();
+            });
+        }
+        WM_MOUSEWHEEL => {
+            let (x, y) = inside();
+            app(|a| {
+                // Fine wheels send many small turns; they add up to whole steps.
+                a.wheel += (w.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+                let turns = a.wheel.trunc();
+                a.wheel -= turns;
+                if turns != 0.0 {
+                    let (x, y) = spot(a, x, y);
+                    a.panel.wheel(x, y, turns);
+                    a.publish();
+                }
+            });
+        }
+        WM_KEYDOWN => {
+            let far = if shift() { 10.0 } else { 1.0 };
+            let key = match VIRTUAL_KEY(w.0 as u16) {
+                VK_UP => Key::Up,
+                VK_DOWN => Key::Down,
+                VK_LEFT => Key::Side(-far),
+                VK_RIGHT => Key::Side(far),
+                VK_HOME => Key::Home,
+                VK_END => Key::End,
+                VK_TAB => Key::Page(if shift() { -1 } else { 1 }),
+                VK_PRIOR => Key::Page(-1),
+                VK_NEXT => Key::Page(1),
+                VK_RETURN | VK_SPACE => Key::Enter,
+                VK_DELETE => Key::Reset,
+                VK_BACK => Key::Erase,
+                VK_ESCAPE => Key::Escape,
+                _ => return DefWindowProcW(h, msg, w, l),
+            };
+            finish(h, app(|a| a.panel.key(key)).flatten());
+        }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(w.0 as u32).filter(|c| c.is_ascii_graphic()) {
+                finish(h, app(|a| a.panel.key(Key::Char(c))).flatten());
+            }
+        }
+        WM_TIMER if w.0 == SAVE => _ = app(App::save),
+        WM_TIMER if w.0 == SLIM => {
+            // Most memory by now is start-up code of the graphics driver that never runs again. Windows can have it back.
+            _ = KillTimer(h, SLIM);
+            _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+        WM_TIMER => {
+            app(App::readout);
+            _ = InvalidateRect(h, None, false);
+        }
+        WM_DPICHANGED => _ = app(|a| a.zoom = a.place(false)),
+        WM_CLOSE => {
+            _ = KillTimer(h, READOUT);
+            _ = ShowWindow(h, SW_HIDE);
+            SetTimer(h, SLIM, 1000, None);
+        }
+        OPEN => open_menu(h),
+        TRAY => match l.0 as u32 & 0xFFFF {
+            WM_CONTEXTMENU => tray_menu(h),
+            NIN_SELECT | NIN_KEYSELECT => open_menu(h),
+            _ => {}
+        },
+        WM_DISPLAYCHANGE => SHARED.layout.store(true, Relaxed),
+        WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => SHARED.layout.store(true, Relaxed),
+        WM_WTSSESSION_CHANGE => match w.0 as u32 {
+            WTS_SESSION_LOCK => _ = SHARED.away.fetch_or(1, Relaxed),
+            WTS_SESSION_UNLOCK => _ = SHARED.away.fetch_and(!1, Relaxed),
+            _ => {}
+        },
+        WM_POWERBROADCAST if w.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            // Only the display state was asked for: 0 is off, 1 is on, 2 is dimmed.
+            let off = (*(l.0 as *const POWERBROADCAST_SETTING)).Data[0] == 0;
+            _ = if off { SHARED.away.fetch_or(2, Relaxed) } else { SHARED.away.fetch_and(!2, Relaxed) };
+            return LRESULT(1);
+        }
+        WM_ENDSESSION if w.0 != 0 => _ = app(App::save),
+        WM_DESTROY => {
+            app(|a| {
+                a.tray(NIM_DELETE);
+                a.save();
+            });
+            PostQuitMessage(0);
+        }
+        // Explorer restarted and forgot all icons.
+        _ if msg == RegisterWindowMessageW(w!("TaskbarCreated")) => _ = app(|a| a.tray(NIM_ADD)),
+        _ => return DefWindowProcW(h, msg, w, l),
+    }
+    LRESULT(0)
+}
+
+fn main() -> Result<()> {
+    let quiet = std::env::args().any(|a| a == "--quiet");
+    unsafe {
+        // Held until the app ends, so there is never more than one.
+        let _only = CreateMutexW(None, false, w!("Local\\SnowWindowApp"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let (false, Ok(other)) = (quiet, FindWindowW(CLASS, None)) {
+                _ = AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(other, OPEN, None, None)?;
+            }
+            return Ok(());
+        }
+        _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let cfg = Settings::load("settings").unwrap_or_default();
+        *SHARED.cfg.lock().unwrap() = cfg.clone();
+        // New random clumps every time
+        SHARED.seed.store(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u32), Relaxed);
+        if autostart() {
+            // The app may have been moved since.
+            _ = set_autostart(true);
+        }
+
+        let me = GetModuleHandleW(None)?;
+        let icon = |size| LoadImageW(me, PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(size), GetSystemMetrics(size), LR_DEFAULTCOLOR).map(|i| HICON(i.0)).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(proc),
+            hInstance: me.into(),
+            hIcon: icon(SM_CXICON),
+            hIconSm: icon(SM_CXSMICON),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, H, None, None, me, None)?;
+        let new = App { hwnd: h, panel: Panel::open(cfg), zoom: 1, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
+        new.tray(NIM_ADD);
+        APP.set(Some(new));
+        _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
+        _ = RegisterPowerSettingNotification(HANDLE(h.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if !quiet {
+            open_menu(h);
+        }
+
+        let snow = std::thread::spawn(stage::run);
+        SetTimer(h, SLIM, 3000, None);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        SHARED.quit.store(true, Relaxed);
+        _ = snow.join();
+    }
+    Ok(())
+}
