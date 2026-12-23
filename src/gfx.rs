@@ -239,12 +239,13 @@ impl Gfx {
         Ok(())
     }
 
-    pub fn set_depths(&mut self, depths: &[f32]) -> Result<()> {
+    /// Takes the depth of every pile column one physics step ago and now.
+    pub fn set_depths(&mut self, depths: &[[f32; 2]]) -> Result<()> {
         let mut stream = std::mem::take(&mut self.depths);
         let grown = self.fill(&mut stream, D3D11_BIND_SHADER_RESOURCE, depths)?;
         if let (true, Some(buffer)) = (grown, &stream.buffer) {
-            let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D11_SRV_DIMENSION_BUFFER, ..Default::default() };
-            desc.Anonymous.Buffer.Anonymous2.NumElements = (stream.bytes / 4) as u32;
+            let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32_FLOAT, ViewDimension: D3D11_SRV_DIMENSION_BUFFER, ..Default::default() };
+            desc.Anonymous.Buffer.Anonymous2.NumElements = (stream.bytes / 8) as u32;
             unsafe {
                 let view = made(|o| self.dev.CreateShaderResourceView(buffer, Some(&desc), o))?;
                 self.ctx.PSSetShaderResources(1, Some(&[Some(view)]));

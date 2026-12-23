@@ -97,6 +97,7 @@ settings! {
     }
     Bit24 {
         bit24, "24-BIT MODE", Toggle, 0, "Every flake becomes a solid, randomly grown clump of pixels.";
+        straight, "FALL STRAIGHT", Toggle, 1, "Clumps fall straight down. Off lets sway, swirls, wind and music move them sideways.";
         pixel, "PIXEL SIZE", Slider(1.0, 8.0, 1.0, " PX"), 3, "Size of one pixel, in flakes and in piles.";
         clump_min, "SMALLEST", Slider(1.0, 14.0, 1.0, " WIDE"), 2, "Pixels across the smallest clumps.";
         clump_max, "BIGGEST", Slider(1.0, 14.0, 1.0, " WIDE"), 6, "Pixels across the biggest clumps.";
@@ -104,7 +105,7 @@ settings! {
         shade, "SHADING", Slider(0.0, 100.0, 5.0, "%"), 60, "How much each pixel varies between the two colors below.";
         px_light, "LIGHT COLOR", Color, 0xFFFFFF, "Color of the lit side of a clump.";
         px_dark, "SHADE COLOR", Color, 0x8DB6EE, "Color of the shaded side of a clump.";
-        shape_motion, "SHAPE MOTION", Slider(0.0, 100.0, 5.0, "%"), 100, "How much a clump's shape decides its fall: wide ones flutter, dense ones drop.";
+        shape_motion, "SHAPE MOTION", Slider(0.0, 100.0, 5.0, "%"), 100, "How much a clump's shape decides its fall: wide ones sink slowly, dense ones drop.";
         px_spin, "SPIN", Slider(0.0, 100.0, 5.0, "%"), 0, "Lets clumps turn. 0 keeps their pixels upright.";
     }
     Wind {
@@ -134,7 +135,7 @@ settings! {
         mouse, "MOUSE PLAY", Toggle, 1, "The cursor pushes flakes around.";
         mouse_size, "REACH", Slider(10.0, 300.0, 5.0, " PX"), 70, "How close flakes must be to feel the cursor.";
         mouse_push, "PUSH", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the cursor pushes flakes.";
-        mouse_sweep, "SWEEP PILES", Toggle, 1, "Moving the cursor through a pile sweeps the snow away.";
+        mouse_sweep, "SWEEP PILES", Toggle, 1, "Moving the cursor through a pile plows the snow along.";
     }
     Screen {
         fps, "FRAME RATE", Choice(&["60", "120", "MAX"]), 1, "Lower is lighter on the PC. MAX uses everything the monitor can show.";
@@ -153,7 +154,7 @@ pub const PRESETS: &[(&str, &[(&str, f32)])] = &[
     ("FLUFFY", &[("amount", 320.0), ("speed", 55.0), ("style", 1.0), ("shape", 0.0), ("size_min", 8.0), ("size_max", 24.0), ("opacity", 85.0), ("build", 60.0), ("max_window", 40.0), ("max_ground", 90.0), ("steep", 60.0)]),
     ("BLIZZARD", &[("amount", 2600.0), ("speed", 150.0), ("style", 4.0), ("size_max", 8.0), ("wind", 160.0), ("gust_power", 520.0), ("gust_every", 7.0), ("turbulence", 60.0), ("build", 40.0), ("max_window", 44.0), ("max_ground", 110.0)]),
     ("24-BIT", &[("bit24", 1.0), ("amount", 320.0), ("build", 60.0)]),
-    ("24-BIT STORM", &[("bit24", 1.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 420.0), ("gust_every", 9.0), ("build", 25.0), ("max_window", 42.0), ("max_ground", 96.0)]),
+    ("24-BIT STORM", &[("bit24", 1.0), ("straight", 0.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("sway", 0.0), ("turbulence", 0.0), ("music_move", 1.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 300.0), ("gust_every", 9.0), ("build", 25.0), ("max_window", 42.0), ("max_ground", 96.0)]),
 ];
 
 pub fn index(key: &str) -> Option<usize> {

@@ -18,7 +18,7 @@ cbuffer Frame : register(b0) {
 };
 
 Texture2DArray<float4> sprites : register(t0);
-Buffer<float> depths : register(t1);
+Buffer<float2> depths : register(t1);    // of each pile column, one physics step ago and now
 SamplerState smp : register(s0);
 
 float4 place(float2 px) { return float4(px * to_ndc + float2(-1, 1), 0, 1); }
@@ -90,6 +90,11 @@ float hash(uint2 k, uint seed) {
     return ((n ^ (n >> 16)) & 0xffffu) / 65535.0;
 }
 
+float depth(uint4 s, int i) {
+    float2 d = depths[s.x + clamp(i, 0, (int)s.y - 1)];
+    return lerp(d.x, d.y, glide);
+}
+
 float4 pile_ps(PileOut p) : SV_Target {
     float4 at = pile[p.id];
     uint4 s = span[p.id];
@@ -98,19 +103,19 @@ float4 pile_ps(PileOut p) : SV_Target {
     float4 c;
     if (bit24) {
         uint2 k = uint2(x, up / cell);
-        float high = floor(depths[s.x + min(k.x, s.y - 1)] / cell + 0.5);
+        float high = floor(depth(s, k.x) / cell + 0.5);
         if (k.y >= high) discard;
         float deep = high - k.y - 1;
         float tone = deep * 0.10 + (hash(k, s.z) - 0.35) * shade * 0.8;
         c = float4(lerp(top_color.rgb, deep_color.rgb, saturate(tone)), 1);
     } else {
         int i = (int)floor(x - 0.5);
-        float a = depths[s.x + clamp(i, 0, (int)s.y - 1)];
-        float b = depths[s.x + clamp(i + 1, 0, (int)s.y - 1)];
-        float high = lerp(a, b, frac(x - 0.5));
+        float high = lerp(depth(s, i), depth(s, i + 1), frac(x - 0.5));
         float cover = saturate(high - up + 0.5) * saturate(high * 1.5);
         float grain = (hash(uint2(p.pos.x - at.x, up), s.z) - 0.5) * 0.10;
-        c = float4(lerp(top_color.rgb, deep_color.rgb, saturate((high - up - 1) / 30.0 + grain)), 1) * cover;
+        // Shaded by the height all around, or every bump would throw a streak down through the pile.
+        float around = min(high, (high + depth(s, i - 3) + depth(s, i + 4) + depth(s, i - 7) + depth(s, i + 8)) / 5);
+        c = float4(lerp(top_color.rgb, deep_color.rgb, saturate((around - up - 1) / 30.0 + grain)), 1) * cover;
     }
     if (behind(p.pos.xy, (uint)at.w)) discard;
     return c;

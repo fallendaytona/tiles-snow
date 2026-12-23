@@ -7,6 +7,7 @@ mod audio;
 mod desktop;
 mod gfx;
 mod panel;
+mod pile;
 mod settings;
 mod snow;
 mod sprites;

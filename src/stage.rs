@@ -74,7 +74,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
     let mut due: Vec<bool> = vec![];
     let mut fresh: Vec<bool> = vec![];
     let mut frame: Box<Frame> = Box::new(unsafe { std::mem::zeroed() });
-    let (mut flakes, mut depths) = (vec![], vec![]);
+    let (mut flakes, mut depths, mut sent) = (vec![], vec![], vec![]);
     let (mut version, mut seed) = (None, None);
     let mut last = Instant::now();
     let mut scanned: Option<Instant> = None;
@@ -99,7 +99,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             version = Some(v);
             let new = SHARED.cfg.lock().unwrap().clone();
             let new_seed = SHARED.seed.load(Relaxed);
-            let shape = |s: &Settings| if on(s.bit24) { [1.0, s.clump_min, s.clump_max, s.rough, s.shade, s.px_light, s.px_dark] } else { [0.0; 7] };
+            let shape = |s: &Settings| if on(s.bit24) { [1.0, s.pixel, s.clump_min, s.clump_max, s.rough, s.shade, s.px_light, s.px_dark] } else { [0.0; 8] };
             let redraw = seed != Some(new_seed) || shape(&new) != shape(&cfg);
             seed = Some(new_seed);
             if (new.monitors, new.floor, new.capture) != (cfg.monitors, cfg.floor, cfg.capture) {
@@ -194,7 +194,11 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             let music = ears.as_mut().map_or(Music::default(), Ears::step);
             world.tick(&cfg, &mut desk.wins, &desktop::dropped, [cursor.x as f32, cursor.y as f32], music);
             world.depths(&mut depths);
-            gfx.set_depths(&depths)?;
+            // In most steps nothing lands and nothing slides.
+            if depths != sent {
+                gfx.set_depths(&depths)?;
+                sent.clone_from(&depths);
+            }
             fresh.fill(true);
             for (i, d) in due.iter_mut().enumerate() {
                 *d |= world.busy(i) || world.melted();
@@ -236,10 +240,10 @@ fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: f32, 
     f.top_color = color(cfg.pile_top);
     f.deep_color = color(cfg.pile_deep);
     let mut n = 0;
-    let mut add = |p: &crate::snow::Pile, x: f32, y: f32, in_front: usize| {
+    let mut add = |p: &crate::pile::Pile, x: f32, y: f32, in_front: usize| {
         if p.high > 0.0 {
             f.pile[n] = [x - left, y - top, p.high, in_front as f32];
-            f.span[n] = [p.offset, p.h.len() as u32, (p.seed * 9999.0) as u32, 0];
+            f.span[n] = [p.offset, p.len() as u32, (p.seed * 9999.0) as u32, 0];
             n += 1;
         }
     };
@@ -262,52 +266,110 @@ mod tests {
     use crate::snow::Win;
     use std::fs;
 
-    /// Renders a made-up desktop for a person to look at: SNOW_PICTURES=folder cargo test -- --ignored pictures
+    /// Draws the snow over a made-up desktop with plain windows on it. BGRA.
+    fn shoot(gfx: &mut Gfx, world: &mut World, desk: &Desktop, cfg: &Settings) -> Vec<u8> {
+        let mut frame: Box<Frame> = Box::new(unsafe { std::mem::zeroed() });
+        let (mut flakes, mut depths) = (vec![], vec![]);
+        world.depths(&mut depths);
+        world.flakes(cfg, 0, &mut flakes);
+        gfx.set_sprites(world.sprites()).unwrap();
+        gfx.set_depths(&depths).unwrap();
+        let piles = compose(world, desk, cfg, 0, 1.0, &mut frame);
+        let (r, floor) = (world.screens[0].rect, world.screens[0].floor);
+        let snow = gfx.picture(Rect { b: floor, ..r }, &flakes, &frame, piles);
+        let wide = r.width() as usize;
+        let mut all = vec![0u8; wide * r.b as usize * 4];
+        for (i, px) in all.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = ((i % wide) as f32, (i / wide) as f32);
+            let face = |w: &Win| {
+                let dark = (w.id == 2) as u8 as f32;
+                let body = if y < w.rect.t + 32.0 { [70.0, 58.0, 52.0] } else { [245.0 - 200.0 * dark, 243.0 - 200.0 * dark, 242.0 - 205.0 * dark] };
+                w.rect.has(x, y).then_some(body)
+            };
+            let sky = [110.0 - y * 0.06, 72.0 - y * 0.033, 40.0 - y * 0.02];
+            let back = if y >= floor { [44.0, 34.0, 30.0] } else { desk.wins.iter().find_map(face).unwrap_or(sky) };
+            let s = snow.get(i * 4..i * 4 + 4).unwrap_or(&[0; 4]);
+            for c in 0..3 {
+                px[c] = (s[c] as f32 + back[c] * (1.0 - s[3] as f32 / 255.0)) as u8;
+            }
+            px[3] = 255;
+        }
+        all
+    }
+
+    fn win(id: isize, l: f32, t: f32, r: f32, b: f32) -> Win {
+        Win { id, rect: Rect { l, t, r, b }, ledge: true, pile: None }
+    }
+
+    /// Renders every preset for a person to look at: SNOW_PICTURES=folder cargo test -- --ignored pictures
     #[test]
     #[ignore = "writes pictures"]
     fn pictures() {
         let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
-        let area = Rect { l: 0.0, t: 0.0, r: 1920.0, b: 1080.0 };
         let mut gfx = Gfx::new().unwrap();
-        let mut frame: Box<Frame> = Box::new(unsafe { std::mem::zeroed() });
         for (name, changes) in PRESETS {
             let cfg = Settings { gusts: 0.0, music: 0.0, ..Settings::preset(changes) };
             let mut world = World::new(&cfg, 3, 1.0);
-            world.set_screens(&cfg, &[(area, 1032.0)]);
-            let win = |id, l, t, r, b| Win { id, rect: Rect { l, t, r, b }, ledge: true, pile: None };
+            world.set_screens(&cfg, &[(Rect { l: 0.0, t: 0.0, r: 1920.0, b: 1080.0 }, 1032.0)]);
             let mut desk = Desktop::default();
             desk.wins = vec![win(1, 930.0, 450.0, 1700.0, 930.0), win(2, 240.0, 285.0, 1140.0, 810.0)];
             world.screens[0].wins = vec![0, 1];
             for _ in 0..(150.0 / TICK) as usize {
                 world.tick(&cfg, &mut desk.wins, &|_| true, [-900.0; 2], Music::default());
             }
-            let (mut flakes, mut depths) = (vec![], vec![]);
-            world.depths(&mut depths);
-            world.flakes(&cfg, 0, &mut flakes);
-            gfx.set_sprites(world.sprites()).unwrap();
-            gfx.set_depths(&depths).unwrap();
-            let piles = compose(&world, &desk, &cfg, 0, 0.5, &mut frame);
-            let seen = Rect { b: 1032.0, ..area };
-            let snow = gfx.picture(seen, &flakes, &frame, piles);
-            let mut all = vec![0u8; 1920 * 1080 * 4];
-            for (i, px) in all.chunks_exact_mut(4).enumerate() {
-                let (x, y) = ((i % 1920) as f32, (i / 1920) as f32);
-                let back = if y >= 1032.0 {
-                    [44.0, 34.0, 30.0]
-                } else {
-                    let face = |w: &Win| {
-                        let r = w.rect;
-                        r.has(x, y).then(|| if y < r.t + 32.0 { [70.0, 58.0, 52.0] } else { [245.0 - 200.0 * (w.id == 2) as u8 as f32, 243.0 - 200.0 * (w.id == 2) as u8 as f32, 242.0 - 205.0 * (w.id == 2) as u8 as f32] })
-                    };
-                    desk.wins.iter().find_map(face).unwrap_or([110.0 - y * 0.06, 72.0 - y * 0.033, 40.0 - y * 0.02])
-                };
-                let s = snow.get(i * 4..i * 4 + 4).unwrap_or(&[0; 4]);
-                for c in 0..3 {
-                    px[c] = (s[c] as f32 + back[c] * (1.0 - s[3] as f32 / 255.0)) as u8;
+            fs::write(format!("{out}/{name}_1920x1080.bgra"), shoot(&mut gfx, &mut world, &desk, &cfg)).unwrap();
+        }
+    }
+
+    /// The same for piles in motion: each file shows one scene as a stack of moments.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn films() {
+        const AT: [f32; 8] = [0.0, 0.1, 0.2, 0.3, 0.45, 0.7, 1.2, 3.0];
+        let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
+        let mut gfx = Gfx::new().unwrap();
+        for (look, pixel) in [("smooth", 0.0f32), ("24bit-1px", 1.0), ("24bit-3px", 3.0)] {
+            let cfg = Settings { bit24: (pixel > 0.0) as u8 as f32, pixel: pixel.max(1.0), amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
+            // What the window or the cursor does after `t` seconds, and the part of the screen to show
+            type Move = fn(f32) -> [f32; 2];
+            let still: Move = |_| [0.0; 2];
+            let drag: Move = |t| [200.0 * (1.0 - (t.min(0.4) / 0.4 * std::f32::consts::PI).cos()), 0.0];
+            let flick: Move = |t| [0.0, -60.0 * (1.0 - (t.min(0.15) / 0.15 * std::f32::consts::PI).cos())];
+            let sweep: Move = |t| [250.0 + 500.0 * (t.min(0.7) / 0.7), 385.0];
+            let away: Move = |_| [-900.0; 2];
+            for (name, path, cursor, rows) in [("drag", drag, away, 130..260), ("flick", flick, away, 10..230), ("plow", still, sweep, 330..420), ("close", still, away, 170..420)] {
+                let mut world = World::new(&cfg, 3, 1.0);
+                world.set_screens(&cfg, &[(Rect { l: 0.0, t: 0.0, r: 1000.0, b: 420.0 }, 410.0)]);
+                let mut desk = Desktop::default();
+                desk.wins = vec![win(2, 200.0, 200.0, 620.0, 330.0)];
+                world.screens[0].wins = vec![0];
+                let fast = Settings { amount: 3000.0, speed: 400.0, build: 200.0, ..cfg.clone() };
+                for (cfg, seconds) in [(&fast, 60.0), (&cfg, 40.0)] {
+                    for _ in 0..(seconds / TICK) as usize {
+                        world.tick(cfg, &mut desk.wins, &|_| true, cursor(0.0).map(|v| v - 2000.0), Music::default());
+                    }
                 }
-                px[3] = 255;
+                let (home, mut strip, mut next) = (desk.wins[0].rect, vec![], 0);
+                for k in 0..=(3.0 / TICK) as usize + 1 {
+                    let t = k as f32 * TICK;
+                    if next < AT.len() && t >= AT[next] - 0.001 {
+                        let all = shoot(&mut gfx, &mut world, &desk, &cfg);
+                        strip.extend_from_slice(&all[rows.start * 4000..rows.end * 4000]);
+                        strip.extend([90u8; 4000 * 2]);
+                        next += 1;
+                    }
+                    if name == "close" {
+                        desk.wins.clear();
+                        world.screens[0].wins.clear();
+                    }
+                    for w in &mut desk.wins {
+                        let [x, y] = path(t + TICK);
+                        w.rect = Rect { l: home.l + x, t: home.t + y, r: home.r + x, b: home.b + y };
+                    }
+                    world.tick(&cfg, &mut desk.wins, &|_| true, cursor(t), Music::default());
+                }
+                fs::write(format!("{out}/{name}-{look}_1000x{}.bgra", strip.len() / 4000), strip).unwrap();
             }
-            fs::write(format!("{out}/{name}.bgra"), all).unwrap();
         }
     }
 }

@@ -38,7 +38,9 @@ pub const GRID: usize = 16;
 pub const FINE: usize = 64;
 /// Smooth sprites: 0 is soft, 1 is round, the rest are crystals.
 pub const CRYSTALS: usize = 30;
-const CLUMPS: usize = 256;
+/// 24-bit mode: this many clumps to fall as flakes, and after them bigger lumps that break off piles.
+pub const CLUMPS: usize = 224;
+const LUMPS: usize = 32;
 
 pub struct Sprite {
     /// Premultiplied RGBA, `GRID` or `FINE` square
@@ -56,7 +58,11 @@ pub struct Sprite {
 pub fn make(cfg: &Settings, seed: u64) -> Vec<Sprite> {
     let mut rng = Rng::new(seed);
     if cfg.bit24 > 0.5 {
-        return (0..CLUMPS).map(|_| clump(&mut rng, cfg)).collect();
+        let (small, big) = (cfg.clump_min.min(cfg.clump_max), cfg.clump_max.max(cfg.clump_min));
+        // About 12 px across, whatever the size of a pixel
+        let lump = (12.0 / cfg.pixel).clamp(big, GRID as f32 - 2.0);
+        let across = |i: usize| if i < CLUMPS { (small, big) } else { (lump * 0.6, lump) };
+        return (0..CLUMPS + LUMPS).map(|i| clump(&mut rng, cfg, across(i))).collect();
     }
     let soft = |x: f32, y: f32| (1.0 - x * x - y * y).max(0.0).powf(1.4);
     let round = |x: f32, y: f32| (15.0 * (0.93 - x.hypot(y))).clamp(0.0, 1.0);
@@ -102,8 +108,8 @@ fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 type Cells = [[bool; GRID]; GRID];
 
 /// Grows one solid piece: start with a single pixel and keep adding ones that touch it, then fill any holes.
-fn clump(rng: &mut Rng, cfg: &Settings) -> Sprite {
-    let across = rng.range(cfg.clump_min.min(cfg.clump_max), cfg.clump_max.max(cfg.clump_min) + 1.0).floor();
+fn clump(rng: &mut Rng, cfg: &Settings, (small, big): (f32, f32)) -> Sprite {
+    let across = rng.range(small, big + 1.0).floor().max(1.0);
     let rough = cfg.rough / 100.0;
     let radius = across / 2.0;
     // Stretch some clumps wide and some tall so shapes differ in more than their outline.

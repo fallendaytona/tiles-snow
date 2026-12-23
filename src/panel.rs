@@ -46,6 +46,7 @@ const TABS: [(&str, Option<Page>, &str); 9] = [
     ("SCREEN", Some(Page::Screen), "Where it snows, how smoothly, and when it gets out of the way."),
     ("SYSTEM", None, "Starting with Windows, cleaning up and quitting."),
 ];
+const IDLE: &str = "Does nothing now: 24-bit clumps fall straight down. Turn off FALL STRAIGHT in the 24-BIT tab first.";
 const HELP: &str = "Point at anything to learn what it does. Type a number for an exact value. Right-click resets.";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -182,6 +183,13 @@ impl Panel {
             }
             t => {
                 for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| Some(d.page) == TABS[t].1) {
+                    if d.key == "bit24" {
+                        // Shares its row with a button.
+                        add(Set(i), LEFT - 6, y, wide - 98, ROW);
+                        add(NewShapes, LEFT + wide - 96, y + 1, 96, ROW - 2);
+                        y += ROW;
+                        continue;
+                    }
                     add(Set(i), LEFT - 6, y, wide + 6, ROW);
                     y += ROW;
                     if let Kind::Color = d.kind {
@@ -191,12 +199,20 @@ impl Panel {
                         y += ROW;
                     }
                 }
-                if t == 3 {
-                    add(NewShapes, LEFT, y + 1, 152, 18);
-                }
             }
         }
         all
+    }
+
+    /// Settings that move snow sideways do nothing while 24-bit clumps fall straight down.
+    fn idle(&self, i: usize) -> bool {
+        let bounce = self.cfg.music_move > 1.5;
+        let sideways = match DEFS[i].key {
+            "sway" | "sway_speed" | "turbulence" | "wind" | "gusts" | "gust_power" | "gust_every" | "gust_blow" => true,
+            "music" | "music_power" => !bounce,
+            _ => false,
+        };
+        sideways && self.cfg.bit24 > 0.5 && self.cfg.straight > 0.5
     }
 
     fn enabled(&self, item: Item) -> bool {
@@ -552,6 +568,13 @@ impl Panel {
                 self.text(CONTROL + 48, y, &format!("{:06X}", v as u32), WHITE);
             }
         }
+        if self.idle(i) {
+            for y in s.y..s.y + s.h {
+                for c in &mut self.px[(y * W + s.x) as usize..(y * W + s.x + s.w) as usize] {
+                    *c = (*c >> 1 & 0x7F7F7F) + (NIGHT >> 1 & 0x7F7F7F);
+                }
+            }
+        }
     }
 
     fn channel(&mut self, s: &Spot, i: usize, shift: u32) {
@@ -572,11 +595,12 @@ impl Panel {
         let of = |item: Item| match item {
             Tab(i) => TABS[i].2,
             Close => "Closes this menu. It keeps snowing; the menu is next to the clock.",
+            Set(i) if self.idle(i) => IDLE,
             Set(i) | Channel(i, _) => DEFS[i].help,
             Preset(_) => "Switches everything but the SCREEN and SYSTEM tabs to this look.",
             Load(_) => "Brings this saved look back.",
             Save(_) => "Keeps the snow as it is now in this slot.",
-            NewShapes => "Grows a new set of 256 random clumps.",
+            NewShapes => "Grows a new set of random clumps.",
             Autostart => "Starts the snow, without this menu, when you sign in to Windows.",
             Show => "Off hides all snow and uses almost nothing. The piles are still there when it comes back.",
             Clear => "Removes all snow that is lying around.",
@@ -699,7 +723,7 @@ mod tests {
     fn click(p: &mut Panel, item: Item, dx: i32) -> Option<Act> {
         let spots = p.spots();
         let s = spots.iter().find(|s| s.item == item).unwrap_or_else(|| panic!("{item:?} is not on this tab"));
-        let (x, y) = (s.x + dx, s.y + s.h / 2);
+        let (x, y) = (s.x + dx.min(s.w - 1), s.y + s.h / 2);
         assert_eq!(p.at(x as f32, y as f32), Some(item), "something else is on top of {item:?}");
         let act = p.press(x as f32, y as f32);
         p.release();
@@ -760,7 +784,7 @@ mod tests {
             }
             p.draw();
         }
-        let help = DEFS.iter().map(|d| d.help).chain(TABS.iter().map(|t| t.2)).chain([HELP]);
+        let help = DEFS.iter().map(|d| d.help).chain(TABS.iter().map(|t| t.2)).chain([HELP, IDLE]);
         help.for_each(|h| assert!(h.is_ascii() && wrap(h).len() <= 2, "does not fit in two lines: {h}"));
         for d in DEFS {
             assert!(d.label.len() <= 14, "{} is too long", d.label);
@@ -829,6 +853,8 @@ mod tests {
         p.looks[1] = Some(Settings::preset(PRESETS[1].1));
         for t in 0..TABS.len() {
             p.turn_to(t);
+            // The WIND tab as it looks when most of it does nothing
+            p.cfg.bit24 = (t == 4) as u8 as f32;
             let (item, x) = p.spots().iter().filter(|s| p.selectable(s.item)).map(|s| (s.item, s)).nth(1).map(|(i, s)| (i, [s.x + 4, s.y + 6])).unwrap();
             p.focus = Some(item);
             p.point(x[0] as f32, (x[1] + 2 * ROW) as f32);
