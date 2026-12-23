@@ -7,9 +7,9 @@ cbuffer Frame : register(b0) {
     float glide;       // 0..1 between the last two physics steps
     float cell;        // width of a pile column in px
     uint win_count;
-    uint bit24;
+    uint pixels;
     float shade;
-    float unused;
+    float fade;        // 8-bit: how much closer to the deep color each pixel of a pile is than the one above it
     float4 top_color;
     float4 deep_color;
     float4 win[MAX_WINS];         // windows, front to back: left, top, right, bottom
@@ -61,7 +61,7 @@ FlakeOut flake_vs(Flake f, uint v : SV_VertexID) {
 float4 flake_ps(FlakeOut f) : SV_Target {
     float2 t = f.uv.xy * 16;
     float2 step_ = fwidth(t);
-    if (bit24) {
+    if (pixels) {
         // Hard pixels, but with their edges blended over exactly one screen pixel, so they glide instead of jumping.
         float2 seam = floor(t + 0.5);
         t = seam + clamp((t - seam) / step_, -0.5, 0.5);
@@ -90,6 +90,9 @@ float hash(uint2 k, uint seed) {
     return ((n ^ (n >> 16)) & 0xffffu) / 65535.0;
 }
 
+// 8-bit snow mixes the shades between its two colors out of dots in this pattern.
+static const float dots[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
 float depth(uint4 s, int i) {
     float2 d = depths[s.x + clamp(i, 0, (int)s.y - 1)];
     return lerp(d.x, d.y, glide);
@@ -101,12 +104,14 @@ float4 pile_ps(PileOut p) : SV_Target {
     float x = (p.pos.x - at.x) / cell;
     float up = at.y - p.pos.y;
     float4 c;
-    if (bit24) {
+    if (pixels) {
         uint2 k = uint2(x, up / cell);
         float high = floor(depth(s, k.x) / cell + 0.5);
         if (k.y >= high) discard;
         float deep = high - k.y - 1;
         float tone = deep * 0.10 + (hash(k, s.z) - 0.35) * shade * 0.8;
+        if (pixels == 1)
+            tone = deep * fade + (dots[k.y % 4 * 4 + k.x % 4] / 15 - 0.5) * shade * 1.2 > 0.5;
         c = float4(lerp(top_color.rgb, deep_color.rgb, saturate(tone)), 1);
     } else {
         int i = (int)floor(x - 0.5);

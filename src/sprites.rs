@@ -1,4 +1,4 @@
-//! Draws the flakes: smooth dots and crystals, or 24-bit mode's randomly grown pixel clumps.
+//! Draws the flakes: smooth dots and crystals, or randomly grown clumps of pixels in 8-bit or 24-bit color.
 
 use crate::settings::Settings;
 
@@ -32,13 +32,18 @@ pub fn rgb(c: f32) -> [f32; 3] {
     [c >> 16, c >> 8, c].map(|v| (v & 255) as f32 / 255.0)
 }
 
+/// The closest of the 256 colors 8-bit hardware could show: 3 bits of red, 3 of green, 2 of blue.
+pub fn snap(c: [f32; 3]) -> [f32; 3] {
+    [0, 1, 2].map(|i| (c[i] * [7.0, 7.0, 3.0][i]).round() / [7.0, 7.0, 3.0][i])
+}
+
 /// Side of the square a clump is drawn in, in pixels of the clump. The outer ring stays empty so edges blend smoothly.
 pub const GRID: usize = 16;
 /// Side of a smooth sprite's texture.
 pub const FINE: usize = 64;
 /// Smooth sprites: 0 is soft, 1 is round, the rest are crystals.
 pub const CRYSTALS: usize = 30;
-/// 24-bit mode: this many clumps to fall as flakes, and after them bigger lumps that break off piles.
+/// Pixel snow: this many clumps to fall as flakes, and after them bigger lumps that break off piles.
 pub const CLUMPS: usize = 224;
 const LUMPS: usize = 32;
 
@@ -57,10 +62,10 @@ pub struct Sprite {
 
 pub fn make(cfg: &Settings, seed: u64) -> Vec<Sprite> {
     let mut rng = Rng::new(seed);
-    if cfg.bit24 > 0.5 {
+    if cfg.pixels > 0.5 {
         let (small, big) = (cfg.clump_min.min(cfg.clump_max), cfg.clump_max.max(cfg.clump_min));
         // About 12 px across, whatever the size of a pixel
-        let lump = (12.0 / cfg.pixel).clamp(big, GRID as f32 - 2.0);
+        let lump = (12.0 / cfg.px_size).clamp(big, GRID as f32 - 2.0);
         let across = |i: usize| if i < CLUMPS { (small, big) } else { (lump * 0.6, lump) };
         return (0..CLUMPS + LUMPS).map(|i| clump(&mut rng, cfg, across(i))).collect();
     }
@@ -141,7 +146,7 @@ fn clump(rng: &mut Rng, cfg: &Settings, (small, big): (f32, f32)) -> Sprite {
     let (x0, y0) = (cols().next().unwrap(), rows().next().unwrap());
     let (w, h) = (cols().next_back().unwrap() - x0 + 1, rows().next_back().unwrap() - y0 + 1);
 
-    let (light, dark, shade) = (rgb(cfg.px_light), rgb(cfg.px_dark), cfg.shade / 100.0);
+    let (light, dark, shade, eight) = (rgb(cfg.px_light), rgb(cfg.px_dark), cfg.shade / 100.0, cfg.pixels == 1.0);
     let mut px = vec![[0u8; 4]; GRID * GRID];
     let mut counts = vec![0u8; w];
     for y in 0..h {
@@ -151,11 +156,13 @@ fn clump(rng: &mut Rng, cfg: &Settings, (small, big): (f32, f32)) -> Sprite {
                 continue;
             }
             counts[x] += 1;
-            // Light comes from the upper left; every pixel also gets its own random tone.
+            // Light comes from the upper left. In 24-bit every pixel also gets its own random tone, in 8-bit there are only three.
             let side = (x as f32 + 0.5) / w as f32 * 0.35 + (y as f32 + 0.5) / h as f32 * 0.65;
             let edge = (!on[gy + 1][gx]) as u8 as f32 * 0.22 - (!on[gy - 1][gx]) as u8 as f32 * 0.22;
-            let tone = ((side * 0.9 + edge + rng.range(-0.22, 0.22)) * shade).clamp(0.0, 1.0);
-            let c = [0, 1, 2].map(|i| (lerp(light[i], dark[i], tone) * 255.0) as u8);
+            let grain = if eight { 0.0 } else { rng.range(-0.22, 0.22) };
+            let tone = ((side * 0.9 + edge + grain) * shade).clamp(0.0, 1.0);
+            let mix = |t: f32| [0, 1, 2].map(|i| lerp(light[i], dark[i], t));
+            let c = if eight { snap(mix(if tone < 0.28 { 0.0 } else if tone < 0.52 { 0.5 } else { 1.0 })) } else { mix(tone) }.map(|c| (c * 255.0).round() as u8);
             px[(y + 1) * GRID + x + 1] = [c[0], c[1], c[2], 255];
         }
     }
@@ -192,7 +199,7 @@ mod tests {
     #[test]
     fn every_clump_is_one_solid_piece() {
         for (seed, rough, max) in [(1, 0.0, 14.0), (2, 55.0, 6.0), (3, 100.0, 14.0), (4, 100.0, 3.0), (5, 100.0, 1.0)] {
-            let cfg = Settings { bit24: 1.0, rough, clump_min: 1.0, clump_max: max, ..Default::default() };
+            let cfg = Settings { pixels: 1.0, rough, clump_min: 1.0, clump_max: max, ..Default::default() };
             for s in make(&cfg, seed) {
                 let all = cells(&s);
                 let (mut seen, mut todo) = (vec![all[0]], vec![all[0]]);
@@ -218,8 +225,16 @@ mod tests {
     }
 
     #[test]
+    fn eight_bit_clumps_have_three_colors_from_the_palette() {
+        let mut colors: Vec<_> = make(&Settings { pixels: 1.0, ..Default::default() }, 5).into_iter().flat_map(|s| s.px).collect();
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors, [[0; 4], [0x92, 0xB6, 0xFF, 255], [0xB6, 0xDB, 0xFF, 255], [255; 4]]);
+    }
+
+    #[test]
     fn clumps_are_random_and_shape_changes_how_they_fall() {
-        let all = make(&Settings { bit24: 1.0, ..Default::default() }, 9);
+        let all = make(&Settings { pixels: 1.0, ..Default::default() }, 9);
         let mut shapes: Vec<_> = all.iter().map(cells).collect();
         shapes.sort();
         shapes.dedup();

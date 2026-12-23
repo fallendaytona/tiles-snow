@@ -127,7 +127,13 @@ pub struct Flake {
 
 /// Size on screen of one clump pixel, kept whole so clumps stay crisp.
 fn pixel(cfg: &Settings, scale: f32) -> f32 {
-    (cfg.pixel * scale).round().max(1.0)
+    (cfg.px_size * scale).round().max(1.0)
+}
+
+/// How much snow a loose clump usually holds, in square px. Of big pixels it needs a few more, or it has no shape.
+fn lump(cfg: &Settings, scale: f32) -> f32 {
+    let px = if on(cfg.pixels) { pixel(cfg, scale) } else { 0.0 };
+    (60.0 * scale * scale).max(10.0 * px * px)
 }
 
 fn on(v: f32) -> bool {
@@ -136,7 +142,7 @@ fn on(v: f32) -> bool {
 
 /// Do clumps fall straight down, with nothing but the cursor moving them sideways?
 fn straight(cfg: &Settings) -> bool {
-    on(cfg.bit24) && on(cfg.straight)
+    on(cfg.pixels) && on(cfg.straight)
 }
 
 impl Flake {
@@ -180,7 +186,7 @@ impl Flake {
         let mut fall = cfg.speed * scale * (1.0 + cfg.speed_var / 100.0 * (r[1] - 0.5) * 1.4);
         let mut sway = cfg.sway / 100.0 * (0.5 + r[2]);
         let mut alpha = cfg.opacity / 100.0;
-        if on(cfg.bit24) {
+        if on(cfg.pixels) {
             self.clump((r[4] * CLUMPS as f32) as u8, sprites, pixel(cfg, scale));
             let (s, k) = (&sprites[self.sprite as usize], cfg.shape_motion / 100.0);
             fall *= lerp(1.0, s.fall, k);
@@ -190,6 +196,10 @@ impl Flake {
                 self.turn = [0.0; 2];
             }
             self.color = [255; 4];
+            if cfg.pixels == 1.0 {
+                // In steps of 10%, so the usual 95% shows the pure colors of the palette.
+                alpha = (alpha * 10.0).round() / 10.0;
+            }
         } else {
             // More small flakes than big ones, as in real snow.
             let near = r[0].powf(1.7);
@@ -278,7 +288,7 @@ impl Air {
             return;
         }
         let mut f = Flake::new(&mut self.rng);
-        if on(cfg.bit24) {
+        if on(cfg.pixels) {
             // Of a few random clumps, the one whose size fits the snow in it best.
             let px = pixel(cfg, self.scale);
             let mut best = (f32::MAX, 0);
@@ -309,7 +319,7 @@ impl Air {
 
     /// Breaks up to `depth` px of snow off some columns and lets it fall. `left` and `base` say where the pile lies.
     fn crumble(&mut self, cfg: &Settings, pile: &mut Pile, left: f32, base: f32, cols: Range<usize>, depth: f32, vel: [f32; 2], skip: isize) {
-        let wide = ((8.0 * self.scale / pile.cell) as usize).max(cols.len() / 100).max(1);
+        let wide = ((8.0 * self.scale / pile.cell) as usize).max(cols.len() / 100).max(3);
         for a in cols.clone().step_by(wide) {
             let part = a..(a + wide).min(cols.end);
             let high = part.clone().map(|i| pile.top(i)).fold(0.0, f32::max).min(depth);
@@ -317,7 +327,7 @@ impl Air {
             if vol < 1.0 {
                 continue;
             }
-            let n = (vol / (64.0 * self.scale * self.scale)).ceil().min(4.0) as usize;
+            let n = (vol / lump(cfg, self.scale)).ceil().min(4.0) as usize;
             let side = if straight(cfg) { 0.0 } else { 35.0 };
             // Some lumps are bigger than others, and bigger ones fall faster.
             let size = [0; 4].map(|_| self.rng.range(0.4, 1.6));
@@ -402,7 +412,7 @@ impl World {
     }
 
     fn cell(&self, cfg: &Settings) -> f32 {
-        if on(cfg.bit24) { pixel(cfg, self.air.scale) } else { (2.0 * self.air.scale).round() }
+        if on(cfg.pixels) { pixel(cfg, self.air.scale) } else { (2.0 * self.air.scale).round() }
     }
 
     /// Replaces the list of monitors. Each is its area and the y its bottom pile rests on.
@@ -587,7 +597,7 @@ impl World {
             for _ in 0..(n + air.rng.f()) as usize {
                 let i = (air.rng.f() * pile.len() as f32) as usize;
                 if pile.top(i) > 2.0 {
-                    let depth = air.rng.range(1.0, 3.5).max(pile.cell * on(cfg.bit24) as u8 as f32);
+                    let depth = air.rng.range(1.0, 3.5).max(pile.cell * on(cfg.pixels) as u8 as f32);
                     let vel = [gust * air.rng.range(0.5, 1.1), air.rng.range(-170.0, -50.0)];
                     let part = i..(i + (6.0 / pile.cell) as usize + 1).min(pile.len());
                     air.crumble(cfg, pile, left, base, part, depth, vel, 0);
@@ -627,7 +637,7 @@ impl World {
 
     fn fall(&mut self, cfg: &Settings, wins: &[Win], wind: f32, beat: bool, from: [f32; 2], cursor: [f32; 2]) {
         let Air { rng, sprites, scale, .. } = &mut self.air;
-        let (scale, style, px, straight) = (*scale, cfg.style as u8, on(cfg.bit24), straight(cfg));
+        let (scale, style, px, straight) = (*scale, cfg.style as u8, on(cfg.pixels), straight(cfg));
         let swirl = cfg.turbulence / 100.0 * 55.0 * scale * if style == 4 { 2.5 } else { 1.0 };
         // Wrapped while still precise; a jump here is invisible because it only shifts the swirl pattern.
         let (t1, t2) = ((self.time * 0.7 % TAU as f64) as f32, (self.time * 0.45 % TAU as f64) as f32);
@@ -803,11 +813,11 @@ impl World {
             for (end, got) in off.into_iter().enumerate() {
                 let spill = &mut p.spill[end];
                 *spill = [spill[0] + got[0], spill[1] + got[1]];
-                if spill[0] < 25.0 * scale * scale {
+                if spill[0] < 0.4 * lump(cfg, scale) {
                     continue;
                 }
                 let [vol, push] = take(spill);
-                let (speed, n) = (push / vol, (vol / (60.0 * scale * scale)).ceil().min(8.0));
+                let (speed, n) = (push / vol, (vol / lump(cfg, scale)).ceil().min(8.0));
                 let (edge, out) = if end == 0 { (p.rect.l, -1.0) } else { (p.rect.r, 1.0) };
                 for _ in 0..n as usize {
                     let rng = &mut self.air.rng;
@@ -843,7 +853,7 @@ impl World {
 
     /// Writes this screen's flakes for the GPU, in px from its top left corner.
     pub fn flakes(&self, cfg: &Settings, i: usize, out: &mut Vec<Inst>) {
-        let (s, fine, tw) = (&self.screens[i], !on(cfg.bit24), cfg.twinkle / 100.0);
+        let (s, fine, tw) = (&self.screens[i], !on(cfg.pixels), cfg.twinkle / 100.0);
         let origin = [s.rect.l, s.rect.t];
         let shown = |f: &&Flake| (!s.covered || f.in_front()) && f.pos[1] + f.half[1] > s.rect.t;
         let glint = |f: &Flake| if tw > 0.0 { 1.0 - tw * (0.5 + 0.5 * (self.time as f32 * (2.0 + 4.0 * f.r[1]) + f.r[2] * TAU).sin()) } else { 1.0 };
@@ -887,7 +897,7 @@ fn plow(air: &mut Air, cfg: &Settings, pile: &mut Pile, left: f32, base: f32, at
             gone += pile.plow(i, low, up + half + 8.0 * air.scale, vel[0] + dx / reach * (60.0 + vel[1].abs() * 0.5), fly);
         }
     }
-    let n = (gone / (50.0 * air.scale * air.scale)).ceil().min(12.0);
+    let n = (gone / lump(cfg, air.scale)).ceil().min(12.0);
     for _ in 0..n as usize {
         let p = [at[0] + air.rng.range(-0.7, 0.9) * reach, at[1] - air.rng.f() * reach];
         let v = [vel[0] * air.rng.range(0.1, 0.9), vel[1] * 0.3 - air.rng.range(60.0, 280.0) * air.scale];
@@ -929,13 +939,13 @@ mod tests {
 
     #[test]
     fn snow_builds_on_windows_and_at_the_bottom_in_both_modes() {
-        for bit24 in [0.0, 1.0] {
-            let cfg = Settings { bit24, amount: 600.0, ..Default::default() };
+        for pixels in [0.0, 1.0] {
+            let cfg = Settings { pixels, amount: 600.0, ..Default::default() };
             let mut w = world(&cfg);
             let mut wins = [win(1, 300.0, 300.0, 700.0, 600.0)];
             run(&mut w, &cfg, &mut wins, 60.0);
-            assert!(snow(&w.piles[0].pile) > 500.0, "window, bit24 {bit24}: {}", snow(&w.piles[0].pile));
-            assert!(snow(&w.screens[0].ground) > 1000.0, "bottom, bit24 {bit24}");
+            assert!(snow(&w.piles[0].pile) > 500.0, "window, pixels {pixels}: {}", snow(&w.piles[0].pile));
+            assert!(snow(&w.screens[0].ground) > 1000.0, "bottom, pixels {pixels}");
             run(&mut w, &cfg, &mut wins, 900.0);
             w.depths(&mut vec![]);
             assert!(w.piles[0].pile.high <= cfg.max_window + 14.0 * w.piles[0].pile.cell, "window pile grew past its limit");
@@ -948,7 +958,7 @@ mod tests {
     fn clumps_fall_straight_down_unless_told_otherwise() {
         for straight in [1.0, 0.0] {
             for style in [0.0, 1.0, 2.0, 3.0, 4.0] {
-                let cfg = Settings { bit24: 1.0, straight, style, wind: 80.0, gust_every: 3.0, turbulence: 100.0, amount: 300.0, ..Default::default() };
+                let cfg = Settings { pixels: 1.0, straight, style, wind: 80.0, gust_every: 3.0, turbulence: 100.0, amount: 300.0, ..Default::default() };
                 let mut w = world(&cfg);
                 let mut shifts = 0;
                 for k in 0..600 {
@@ -978,13 +988,13 @@ mod tests {
 
     #[test]
     fn a_window_inside_another_still_gets_snow() {
-        for bit24 in [0.0, 1.0] {
-            let cfg = Settings { bit24, ..quiet() };
+        for pixels in [0.0, 1.0] {
+            let cfg = Settings { pixels, ..quiet() };
             let mut w = world(&cfg);
             let mut wins = [win(3, 500.0, 480.0, 700.0, 580.0), win(1, 400.0, 400.0, 800.0, 600.0), win(2, 100.0, 100.0, 1100.0, 700.0)];
             run(&mut w, &cfg, &mut wins, 180.0);
             let deep = [0, 1].map(|i| snow(&w.piles[wins[i].pile.unwrap()].pile) / wins[i].rect.width());
-            assert!(deep.iter().all(|d| *d > 3.0), "bit24 {bit24}: only {deep:?} px deep after three minutes");
+            assert!(deep.iter().all(|d| *d > 3.0), "pixels {pixels}: only {deep:?} px deep after three minutes");
         }
     }
 
@@ -1101,9 +1111,9 @@ mod tests {
 
     #[test]
     fn a_closed_windows_snow_ends_up_below() {
-        for bit24 in [0.0, 1.0] {
+        for pixels in [0.0, 1.0] {
             // Far from its limit, so none of it sinks in
-            let cfg = Settings { bit24, amount: 1500.0, max_ground: 400.0, ..quiet() };
+            let cfg = Settings { pixels, amount: 500.0, max_ground: 400.0, ..quiet() };
             let mut w = world(&cfg);
             let mut wins = [win(1, 300.0, 300.0, 700.0, 600.0)];
             run(&mut w, &cfg, &mut wins, 60.0);
@@ -1112,7 +1122,7 @@ mod tests {
             let (pile, ground) = (snow(&w.piles[0].pile), snow(&w.screens[0].ground));
             run(&mut w, &calm, &mut [], 4.0);
             let got = snow(&w.screens[0].ground) - ground;
-            assert!(w.air.loose.is_empty() && got > pile * 0.85 && got < pile * 1.05, "bit24 {bit24}: {pile} fell, {got} arrived");
+            assert!(w.air.loose.is_empty() && got > pile * 0.85 && got < pile * 1.05, "pixels {pixels}: {pile} fell, {got} arrived");
         }
     }
 
@@ -1157,7 +1167,7 @@ mod tests {
         let mut w = world(&cfg);
         run(&mut w, &cfg, &mut [win(1, 300.0, 300.0, 700.0, 600.0)], 60.0);
         let before = snow(&w.piles[0].pile);
-        cfg.bit24 = 1.0;
+        cfg.pixels = 1.0;
         w.apply(&cfg, 1, true);
         let after = snow(&w.piles[0].pile);
         assert!((after - before).abs() < before * 0.1, "{before} became {after}");

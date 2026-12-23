@@ -5,7 +5,7 @@ use crate::desktop::{self, Desktop, Monitor};
 use crate::gfx::{Frame, Gfx, MAX_WINS, Overlay};
 use crate::settings::Settings;
 use crate::snow::{INSET, Music, Rect, TICK, World};
-use crate::sprites::rgb;
+use crate::sprites::{rgb, snap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -99,7 +99,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             version = Some(v);
             let new = SHARED.cfg.lock().unwrap().clone();
             let new_seed = SHARED.seed.load(Relaxed);
-            let shape = |s: &Settings| if on(s.bit24) { [1.0, s.pixel, s.clump_min, s.clump_max, s.rough, s.shade, s.px_light, s.px_dark] } else { [0.0; 8] };
+            let shape = |s: &Settings| if on(s.pixels) { [s.pixels, s.px_size, s.clump_min, s.clump_max, s.rough, s.shade, s.px_light, s.px_dark] } else { [0.0; 8] };
             let redraw = seed != Some(new_seed) || shape(&new) != shape(&cfg);
             seed = Some(new_seed);
             if (new.monitors, new.floor, new.capture) != (cfg.monitors, cfg.floor, cfg.capture) {
@@ -228,15 +228,16 @@ fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: f32, 
     let s = &world.screens[i];
     let (left, top) = (s.rect.l, s.rect.t);
     let color = |c: f32| {
-        let [r, g, b] = rgb(c);
+        let [r, g, b] = if cfg.pixels == 1.0 { snap(rgb(c)) } else { rgb(c) };
         [r, g, b, 1.0]
     };
     f.to_ndc = [2.0 / s.rect.width(), -2.0 / (s.floor - top)];
     f.glide = glide;
     f.cell = s.ground.cell;
     f.win_count = s.wins.len() as u32;
-    f.bit24 = on(cfg.bit24) as u32;
+    f.pixels = cfg.pixels as u32;
     f.shade = cfg.shade / 100.0;
+    f.fade = cfg.px_size * 0.05;
     f.top_color = color(cfg.pile_top);
     f.deep_color = color(cfg.pile_deep);
     let mut n = 0;
@@ -328,8 +329,8 @@ mod tests {
         const AT: [f32; 8] = [0.0, 0.1, 0.2, 0.3, 0.45, 0.7, 1.2, 3.0];
         let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
         let mut gfx = Gfx::new().unwrap();
-        for (look, pixel) in [("smooth", 0.0f32), ("24bit-1px", 1.0), ("24bit-3px", 3.0)] {
-            let cfg = Settings { bit24: (pixel > 0.0) as u8 as f32, pixel: pixel.max(1.0), amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
+        for (look, pixels, px_size) in [("smooth", 0.0, 4.0), ("8bit", 1.0, 4.0), ("24bit", 2.0, 1.0)] {
+            let cfg = Settings { pixels, px_size, amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
             // What the window or the cursor does after `t` seconds, and the part of the screen to show
             type Move = fn(f32) -> [f32; 2];
             let still: Move = |_| [0.0; 2];

@@ -215,12 +215,12 @@ fn finish(h: HWND, act: Option<Act>) {
 
 /// The menu that opens from the icon next to the clock.
 fn tray_menu(h: HWND) {
-    let Some((bit24, shown)) = app(|a| (a.panel.cfg.bit24 > 0.5, a.panel.shown)) else { return };
+    let Some((eight, shown)) = app(|a| (a.panel.cfg.pixels == 1.0, a.panel.shown)) else { return };
     let tick = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         _ = AppendMenuW(menu, MF_STRING, 1, w!("Customize..."));
-        _ = AppendMenuW(menu, tick(bit24), 2, w!("24-bit mode"));
+        _ = AppendMenuW(menu, tick(eight), 2, w!("8-bit mode"));
         _ = AppendMenuW(menu, tick(shown), 3, w!("Show snow"));
         _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear piles"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -235,7 +235,7 @@ fn tray_menu(h: HWND) {
         _ = DestroyMenu(menu);
         match pick {
             1 => open_menu(h),
-            2 => _ = app(|a| a.panel.cfg.bit24 = !bit24 as u8 as f32),
+            2 => _ = app(|a| a.panel.cfg.pixels = !eight as u8 as f32),
             3 => _ = app(|a| a.panel.shown = !shown),
             _ => {}
         }

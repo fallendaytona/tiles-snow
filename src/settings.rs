@@ -6,7 +6,7 @@ use std::{env, fs, io, path::PathBuf};
 pub enum Page {
     Fall,
     Look,
-    Bit24,
+    Pixels,
     Wind,
     Piles,
     Mouse,
@@ -85,20 +85,20 @@ settings! {
         behind, "BEHIND", Slider(0.0, 100.0, 1.0, "%"), 20, "Share that slips behind windows and lands at the bottom. The rest lands on windows.";
     }
     Look {
-        shape, "SHAPE", Choice(&["SOFT", "ROUND", "CRYSTAL", "MIX"]), 3, "Flake shape when 24-bit mode is off. MIX turns the big ones into crystals.";
+        shape, "SHAPE", Choice(&["SOFT", "ROUND", "CRYSTAL", "MIX"]), 3, "Flake shape when pixel snow is off. MIX turns the big ones into crystals.";
         size_min, "SMALLEST", Slider(1.0, 64.0, 1.0, " PX"), 3, "Size of the smallest flakes.";
         size_max, "BIGGEST", Slider(1.0, 96.0, 1.0, " PX"), 11, "Size of the biggest flakes.";
-        opacity, "OPACITY", Slider(5.0, 100.0, 5.0, "%"), 95, "How solid flakes look. Also used in 24-bit mode.";
+        opacity, "OPACITY", Slider(5.0, 100.0, 5.0, "%"), 95, "How solid flakes look, pixel snow included.";
         depth, "DEPTH", Slider(0.0, 100.0, 5.0, "%"), 55, "Makes small flakes fainter and slower, as if they were far away.";
         spin, "SPIN", Slider(0.0, 300.0, 5.0, "%"), 100, "How fast crystals turn.";
-        twinkle, "TWINKLE", Slider(0.0, 100.0, 5.0, "%"), 0, "Makes flakes glint as they fall. Also used in 24-bit mode.";
+        twinkle, "TWINKLE", Slider(0.0, 100.0, 5.0, "%"), 0, "Makes flakes glint as they fall, pixel snow included.";
         color_a, "COLOR A", Color, 0xFFFFFF, "Each flake gets a random mix of color A and color B.";
         color_b, "COLOR B", Color, 0xD6E8FF, "Each flake gets a random mix of color A and color B.";
     }
-    Bit24 {
-        bit24, "24-BIT MODE", Toggle, 0, "Every flake becomes a solid, randomly grown clump of pixels.";
+    Pixels {
+        pixels, "PIXEL SNOW", Choice(&["OFF", "8-BIT", "24-BIT"]), 0, "8-BIT: flat pixels from a 256-color palette. 24-BIT: each pixel gets its own shade. OFF: smooth.";
         straight, "FALL STRAIGHT", Toggle, 1, "Clumps fall straight down. Off lets sway, swirls, wind and music move them sideways.";
-        pixel, "PIXEL SIZE", Slider(1.0, 8.0, 1.0, " PX"), 3, "Size of one pixel, in flakes and in piles.";
+        px_size, "PIXEL SIZE", Slider(1.0, 8.0, 1.0, " PX"), 4, "Size of one pixel, in flakes and in piles.";
         clump_min, "SMALLEST", Slider(1.0, 14.0, 1.0, " WIDE"), 2, "Pixels across the smallest clumps.";
         clump_max, "BIGGEST", Slider(1.0, 14.0, 1.0, " WIDE"), 6, "Pixels across the biggest clumps.";
         rough, "ROUGHNESS", Slider(0.0, 100.0, 5.0, "%"), 55, "0 grows neat round clumps, 100 grows wild uneven ones.";
@@ -153,8 +153,8 @@ pub const PRESETS: &[(&str, &[(&str, f32)])] = &[
     ("CALM", &[("amount", 260.0), ("speed", 38.0), ("sway", 140.0), ("sway_speed", 60.0), ("wind", 0.0), ("gusts", 0.0), ("turbulence", 10.0)]),
     ("FLUFFY", &[("amount", 320.0), ("speed", 55.0), ("style", 1.0), ("shape", 0.0), ("size_min", 8.0), ("size_max", 24.0), ("opacity", 85.0), ("build", 60.0), ("max_window", 40.0), ("max_ground", 90.0), ("steep", 60.0)]),
     ("BLIZZARD", &[("amount", 2600.0), ("speed", 150.0), ("style", 4.0), ("size_max", 8.0), ("wind", 160.0), ("gust_power", 520.0), ("gust_every", 7.0), ("turbulence", 60.0), ("build", 40.0), ("max_window", 44.0), ("max_ground", 110.0)]),
-    ("24-BIT", &[("bit24", 1.0), ("amount", 320.0), ("build", 60.0)]),
-    ("24-BIT STORM", &[("bit24", 1.0), ("straight", 0.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("sway", 0.0), ("turbulence", 0.0), ("music_move", 1.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 300.0), ("gust_every", 9.0), ("build", 25.0), ("max_window", 42.0), ("max_ground", 96.0)]),
+    ("8-BIT", &[("pixels", 1.0), ("amount", 320.0), ("build", 60.0)]),
+    ("8-BIT STORM", &[("pixels", 1.0), ("straight", 0.0), ("amount", 1100.0), ("speed", 120.0), ("style", 4.0), ("sway", 0.0), ("turbulence", 0.0), ("music_move", 1.0), ("clump_max", 5.0), ("wind", 120.0), ("gust_power", 300.0), ("gust_every", 9.0), ("build", 25.0), ("max_window", 42.0), ("max_ground", 96.0)]),
 ];
 
 pub fn index(key: &str) -> Option<usize> {
@@ -189,12 +189,14 @@ impl Settings {
     pub fn from_text(text: &str) -> Settings {
         let mut s = Settings::default();
         for (key, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            // Up to 1.1 this was a 24-bit switch. The pixel size from back then is skipped: it is too fine to look 8-bit.
+            let key = if key.trim() == "bit24" { "pixels" } else { key.trim() };
             let v = v.trim();
             let v = match v.strip_prefix('#') {
                 Some(hex) => u32::from_str_radix(hex, 16).ok().map(|n| n as f32),
                 None => v.parse().ok(),
             };
-            if let (Some(i), Some(v)) = (index(key.trim()), v) {
+            if let (Some(i), Some(v)) = (index(key), v) {
                 s.set(i, v);
             }
         }
@@ -235,10 +237,17 @@ mod tests {
 
     #[test]
     fn damaged_file_is_safe() {
-        let s = Settings::from_text("amount = 99999999\nspeed = NaN\nstyle = 77\npixel = -3\ncolor_a = #GG\nnope = 1\n===\nbit24 = 1");
+        let s = Settings::from_text("amount = 99999999\nspeed = NaN\nstyle = 77\npx_size = -3\ncolor_a = #GG\nnope = 1\n===\npixels = 9");
         let d = Settings::default();
-        assert_eq!((s.amount, s.speed, s.style, s.pixel, s.color_a), (4000.0, d.speed, 4.0, 1.0, d.color_a));
-        assert_eq!(s.bit24, 1.0);
+        assert_eq!((s.amount, s.speed, s.style, s.px_size, s.color_a), (4000.0, d.speed, 4.0, 1.0, d.color_a));
+        assert_eq!(s.pixels, 2.0);
+    }
+
+    #[test]
+    fn a_24_bit_file_from_before_becomes_8_bit() {
+        let s = Settings::from_text("amount = 320\nbit24 = 1\npixel = 1\nclump_max = 5\n");
+        assert_eq!(s, Settings { amount: 320.0, pixels: 1.0, clump_max: 5.0, ..Default::default() });
+        assert_eq!(Settings::from_text("bit24 = 0"), Settings::default());
     }
 
     #[test]
@@ -260,6 +269,6 @@ mod tests {
     fn presets_leave_this_pcs_choices_alone() {
         let mut s = Settings { fps: 2.0, capture: 1.0, ..Default::default() };
         s.adopt(&Settings::preset(PRESETS[4].1));
-        assert_eq!((s.fps, s.capture, s.bit24), (2.0, 1.0, 1.0));
+        assert_eq!((s.fps, s.capture, s.pixels), (2.0, 1.0, 1.0));
     }
 }

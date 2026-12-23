@@ -39,14 +39,14 @@ const TABS: [(&str, Option<Page>, &str); 9] = [
     ("PRESETS", None, "One-click looks, and places to keep your own."),
     ("FALL", Some(Page::Fall), "How much snow falls, how fast, and along which path."),
     ("LOOK", Some(Page::Look), "Shape, size and color of the smooth flakes."),
-    ("24-BIT", Some(Page::Bit24), "Flakes grown at random out of chunky pixels."),
+    ("8-BIT", Some(Page::Pixels), "Flakes grown at random out of chunky pixels, in 8-bit or 24-bit color."),
     ("WIND", Some(Page::Wind), "Steady wind, gusts, and wind that follows your music."),
     ("PILES", Some(Page::Piles), "How snow settles on windows and at the bottom of the screen."),
     ("MOUSE", Some(Page::Mouse), "How the cursor plays with the snow."),
     ("SCREEN", Some(Page::Screen), "Where it snows, how smoothly, and when it gets out of the way."),
     ("SYSTEM", None, "Starting with Windows, cleaning up and quitting."),
 ];
-const IDLE: &str = "Does nothing now: 24-bit clumps fall straight down. Turn off FALL STRAIGHT in the 24-BIT tab first.";
+const IDLE: &str = "Does nothing now: pixel snow falls straight down. Turn off FALL STRAIGHT in the 8-BIT tab first.";
 const HELP: &str = "Point at anything to learn what it does. Type a number for an exact value. Right-click resets.";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -183,7 +183,7 @@ impl Panel {
             }
             t => {
                 for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| Some(d.page) == TABS[t].1) {
-                    if d.key == "bit24" {
+                    if d.key == "straight" {
                         // Shares its row with a button.
                         add(Set(i), LEFT - 6, y, wide - 98, ROW);
                         add(NewShapes, LEFT + wide - 96, y + 1, 96, ROW - 2);
@@ -204,7 +204,7 @@ impl Panel {
         all
     }
 
-    /// Settings that move snow sideways do nothing while 24-bit clumps fall straight down.
+    /// Settings that move snow sideways do nothing while clumps of pixels fall straight down.
     fn idle(&self, i: usize) -> bool {
         let bounce = self.cfg.music_move > 1.5;
         let sideways = match DEFS[i].key {
@@ -212,7 +212,7 @@ impl Panel {
             "music" | "music_power" => !bounce,
             _ => false,
         };
-        sideways && self.cfg.bit24 > 0.5 && self.cfg.straight > 0.5
+        sideways && self.cfg.pixels > 0.5 && self.cfg.straight > 0.5
     }
 
     fn enabled(&self, item: Item) -> bool {
@@ -709,7 +709,7 @@ fn wrap(text: &str) -> Vec<String> {
 fn summary(s: &Settings) -> String {
     let i = index("style").unwrap();
     let Kind::Choice(names) = &DEFS[i].kind else { unreachable!() };
-    format!("{}{} {}", if s.bit24 > 0.5 { "24-BIT " } else { "" }, names[s.style as usize], s.amount)
+    format!("{}{} {}", ["", "8-BIT ", "24-BIT "][s.pixels as usize], names[s.style as usize], s.amount)
 }
 
 #[cfg(test)]
@@ -827,12 +827,12 @@ mod tests {
         let mut p = panel();
         p.cfg.fps = 2.0;
         assert_eq!(click(&mut p, Preset(4), 5), None);
-        assert_eq!((p.cfg.bit24, p.cfg.fps), (1.0, 2.0));
+        assert_eq!((p.cfg.pixels, p.cfg.fps), (1.0, 2.0));
         assert_eq!(click(&mut p, Load(0), 5), None);
-        assert_eq!(p.cfg.bit24, 1.0, "an empty slot must do nothing");
+        assert_eq!(p.cfg.pixels, 1.0, "an empty slot must do nothing");
         p.turn_to(8);
         click(&mut p, Reset, 5);
-        assert_eq!(p.cfg.bit24, 1.0, "reset must ask first");
+        assert_eq!(p.cfg.pixels, 1.0, "reset must ask first");
         click(&mut p, Show, 5);
         assert!(!p.shown);
         click(&mut p, Reset, 5);
@@ -853,8 +853,8 @@ mod tests {
         p.looks[1] = Some(Settings::preset(PRESETS[1].1));
         for t in 0..TABS.len() {
             p.turn_to(t);
-            // The WIND tab as it looks when most of it does nothing
-            p.cfg.bit24 = (t == 4) as u8 as f32;
+            // Also shows the WIND tab as it looks when most of it does nothing
+            p.cfg.pixels = (t == 3 || t == 4) as u8 as f32;
             let (item, x) = p.spots().iter().filter(|s| p.selectable(s.item)).map(|s| (s.item, s)).nth(1).map(|(i, s)| (i, [s.x + 4, s.y + 6])).unwrap();
             p.focus = Some(item);
             p.point(x[0] as f32, (x[1] + 2 * ROW) as f32);
