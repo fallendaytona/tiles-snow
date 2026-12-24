@@ -1,6 +1,6 @@
 # Snow Window: handover
 
-Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.6.1, tag `v1.6.1`). See README.md for building it.
+Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.6.2, tag `v1.6.2`). See README.md for building it.
 
 ## Next: a Mac version
 

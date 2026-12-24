@@ -295,6 +295,8 @@ struct Bit {
     r: f32,
     /// Radius of a round grain, 0 for powder
     grain: f32,
+    /// The shape it is drawn with in pixel snow
+    sprite: u8,
     from: Origin,
 }
 
@@ -356,7 +358,10 @@ impl Air {
         let one = if n > room { vol / room.max(1) as f32 } else { one };
         for _ in 0..n.min(room) {
             let [pos, vel] = each(&mut self.rng);
-            self.bits.push(Bit { pos, was: pos, vel, vol: one, grain: 0.0, r: self.rng.f(), from });
+            let r = self.rng.f();
+            // In pixel snow powder is tiny bits.
+            let sprite = (CLUMPS + (r * BITS as f32) as usize) as u8;
+            self.bits.push(Bit { pos, was: pos, vel, vol: one, grain: 0.0, sprite, r, from });
         }
     }
 
@@ -405,13 +410,35 @@ impl Air {
         }
     }
 
-    /// Snow shoved off a window leaves as small round grains, `r` px across the middle: more snow, more of them.
-    fn grains(&mut self, vol: f32, r: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
-        let n = ((vol / (PI * r * r)).round().max(1.0) as usize).min(BITS_MAX - self.bits.len());
+    /// The smallest dot of snow there is to see, in square px.
+    fn dot(&self, cfg: &Settings) -> f32 {
+        let across = if on(cfg.pixels) { pixel(cfg, self.scale) } else { self.scale * PI.sqrt() };
+        across * across
+    }
+
+    /// Snow shoved off a window leaves as small round grains, `r` px across the middle: more snow, more of them. What is
+    /// less than one makes a smaller one. In pixel snow a grain is a clump of about that size, and they are counted by its
+    /// pixels, so that as much is seen to fall as came off.
+    fn grains(&mut self, cfg: &Settings, vol: f32, r: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
+        let want = (PI * r * r).min(vol).max(self.dot(cfg));
+        // The shapes nearest to that size, and how much one of them shows on average
+        let (shapes, one) = if on(cfg.pixels) {
+            let px = pixel(cfg, self.scale);
+            let area: Vec<f32> = self.sprites.iter().map(|s| s.cols.iter().map(|&c| c as f32).sum::<f32>() * px * px).collect();
+            let off = |a: f32| (a / want).ln().abs();
+            let best = area.iter().fold(f32::MAX, |best, &a| best.min(off(a)));
+            let fits: Vec<usize> = (0..area.len()).filter(|&i| off(area[i]) <= best + 0.35).collect();
+            let one = fits.iter().map(|&i| area[i]).sum::<f32>() / fits.len() as f32;
+            (fits.into_iter().map(|i| i as u8).collect(), one)
+        } else {
+            (vec![0], want)
+        };
+        let n = ((vol / one).round().max(1.0) as usize).min(BITS_MAX - self.bits.len());
         for _ in 0..n {
             let [pos, vel] = each(&mut self.rng);
-            let grain = r * self.rng.range(0.85, 1.15);
-            self.bits.push(Bit { pos, was: pos, vel, vol: vol / n as f32, grain, r: self.rng.f(), from });
+            let grain = (want / PI).sqrt() * self.rng.range(0.85, 1.15);
+            let sprite = shapes[(self.rng.f() * shapes.len() as f32) as usize];
+            self.bits.push(Bit { pos, was: pos, vel, vol: vol / n as f32, grain, sprite, r: self.rng.f(), from });
         }
     }
 }
@@ -1088,9 +1115,9 @@ impl World {
                 let reach = ((170.0 * scale / p.pile.cell) as usize).min(n);
                 let deep = (0..reach).map(|i| p.pile.top(if end == 0 { i } else { n - 1 - i })).fold(0.0, f32::max);
                 let r = (0.13 * deep).clamp(GRAIN[0] * scale, GRAIN[1] * scale);
-                // Shoved snow goes as soon as it makes a grain. Less than that lets go too, after a while.
-                let (shoved, gathered) = (p.pile.swept(), spill[0]);
-                let ready = if shoved { gathered >= PI * r * r || gathered > 0.0 && self.air.rng.f() < dt * 1.5 } else { gathered >= 2.0 * pinch(cfg, scale) };
+                // Shoved snow goes as soon as it makes a grain. Less than that lets go too, after a while, if it can be seen.
+                let (shoved, gathered, dot) = (p.pile.swept(), spill[0], self.air.dot(cfg));
+                let ready = if shoved { gathered >= (PI * r * r).max(dot) || gathered >= dot && self.air.rng.f() < dt * 1.5 } else { gathered >= 2.0 * pinch(cfg, scale) };
                 if !ready {
                     continue;
                 }
@@ -1108,7 +1135,7 @@ impl World {
                     [at, [p.vel[0] + speed * along + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + down + rng.range(0.0, 60.0) * scale]]
                 };
                 if shoved {
-                    self.air.grains(vol, r, from, each);
+                    self.air.grains(cfg, vol, r, from, each);
                 } else {
                     self.air.puff(cfg, vol, from, each);
                 }
@@ -1180,10 +1207,8 @@ impl World {
                 let big = b.r * b.r;
                 (0, [lerp(1.7, 4.2, big) * scale; 2], [GRID as u8; 2], lerp(255.0, 90.0, big) as u8)
             } else {
-                // In pixel snow a grain is a clump like the falling ones, powder is tiny bits.
-                let i = if b.grain > 0.0 { (b.r * CLUMPS as f32) as usize } else { CLUMPS + (b.r * BITS as f32) as usize };
-                let c = &self.air.sprites[i];
-                (i as u8, [(c.w + 2) as f32 * px / 2.0, (c.h + 2) as f32 * px / 2.0], [c.w as u8 + 2, c.h as u8 + 2], 255)
+                let c = &self.air.sprites[b.sprite as usize];
+                (b.sprite, [(c.w + 2) as f32 * px / 2.0, (c.h + 2) as f32 * px / 2.0], [c.w as u8 + 2, c.h as u8 + 2], 255)
             };
             let color = if fine { [r, g, b_, alpha] } else { [255, 255, 255, alpha] };
             let hides = s.wins.partition_point(|&k| k < b.from.z).min(127) as u8;
@@ -1569,7 +1594,8 @@ mod tests {
                     far = w.air.bits.iter().filter(|b| b.from.skip == 1 && b.pos[1] < 600.0).fold(far, |far, b| far.max(300.0 - b.pos[0]).max(b.pos[0] - 700.0));
                     // How far beyond the pile's own end the nearest of it is
                     let past = |x: f32| if end == 0.0 { 300.0 + INSET - x } else { x - (700.0 - INSET) };
-                    gap = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(gap, |gap, b| gap.min(past(b.pos[0])));
+                    // At this end only: what trickles off the far one would hide any gap here.
+                    gap = w.air.bits.iter().filter(|b| b.from.skip == 1 && past(b.pos[0]) > -200.0).fold(gap, |gap, b| gap.min(past(b.pos[0])));
                     most = most.max(w.air.bits.iter().filter(|b| b.from.skip == 1).count());
                     grains = grains.max(w.air.bits.iter().filter(|b| b.from.skip == 1 && b.grain > 0.0).count());
                 }
@@ -1578,7 +1604,8 @@ mod tests {
                 let fell = w.screens[0].ground.volume() - below;
                 assert!(wall < 7.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
                 assert!(far < 0.7 * speed, "pixels {pixels}, to {to}: snow got {far} px from the window, farther than that push can fling it");
-                assert!(gap < 2.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
+                // No farther out than the cursor gets in one step of the snow
+                assert!(gap < speed * TICK / FINE as f32 + 1.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
                 assert!(face < 1.0, "pixels {pixels}, to {to}: {face} px was left standing at the very end, like a little wall");
                 assert!(most < 150, "pixels {pixels}, to {to}: {most} bits of snow were coming down at once");
                 assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
@@ -1734,36 +1761,61 @@ mod tests {
         }
     }
 
-    /// Asked for by the user: what falls off must match what comes off, small and neat. Grains hold as much as came off, and are a little bigger off a deep heap.
+    /// How much snow a falling grain shows, in square px
+    fn seen(w: &World, cfg: &Settings, b: &Bit) -> f32 {
+        if !on(cfg.pixels) {
+            return PI * b.grain * b.grain;
+        }
+        let px = pixel(cfg, w.air.scale);
+        w.air.sprites[b.sprite as usize].cols.iter().map(|&c| c as f32).sum::<f32>() * px * px
+    }
+
+    /// Asked for by the user: what falls off must match what comes off, small and neat. In every kind of snow the grains
+    /// show about as much as came off, and they are bigger off a deep heap, unless the pixels are too big to tell.
     #[test]
     fn what_falls_off_a_window_matches_the_snow_that_is_there() {
-        // The biggest grain, the snow in all the grains, and all that left the window, when the cursor pushes a layer `deep` px thick off its end
-        let push = |deep: f32| {
-            let cfg = Settings { amount: 2000.0, speed: 300.0, build: 400.0, max_window: deep, front: 0.0, behind: 0.0, ..quiet() };
-            let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
-            run(&mut w, &cfg, &mut wins, 40.0);
-            w.screens[0].flakes.clear();
-            let calm = Settings { snowing: 0.0, ..cfg };
-            let (before, mut biggest, mut seen, mut held) = (w.piles[0].pile.volume(), 0.0f32, vec![], 0.0f32);
-            w.cursor = Some([640.0, 296.0]);
-            for k in 0..45 {
-                let hand = |t: f32| [(640.0 + 115.0 * (k as f32 * TICK + t)).min(720.0), 296.0];
-                w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
-                for b in w.air.bits.iter().filter(|b| b.grain > 0.0) {
-                    biggest = biggest.max(b.grain);
-                    if !seen.contains(&b.r.to_bits()) {
-                        seen.push(b.r.to_bits());
-                        held += PI * b.grain * b.grain;
+        for (pixels, px_size) in [(0.0, 1.0), (1.0, 1.0), (2.0, 1.0), (1.0, 3.0), (1.0, 8.0)] {
+            // How much a grain shows on average, how much all of them show, and all that left the window, when the cursor
+            // pushes a layer `deep` px thick off its end
+            let push = |deep: f32| {
+                let cfg = Settings { pixels, px_size, amount: 2000.0, speed: 300.0, build: 400.0, max_window: deep, front: 0.0, behind: 0.0, ..quiet() };
+                let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
+                run(&mut w, &cfg, &mut wins, 40.0);
+                w.screens[0].flakes.clear();
+                let calm = Settings { snowing: 0.0, ..cfg.clone() };
+                let (before, mut ids, mut shown) = (w.piles[0].pile.volume(), vec![], 0.0f32);
+                w.cursor = Some([640.0, 296.0]);
+                for k in 0..45 {
+                    let hand = |t: f32| [(640.0 + 115.0 * (k as f32 * TICK + t)).min(720.0), 296.0];
+                    w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
+                    for b in w.air.bits.iter().filter(|b| b.grain > 0.0) {
+                        if !ids.contains(&b.r.to_bits()) {
+                            ids.push(b.r.to_bits());
+                            shown += seen(&w, &cfg, b);
+                        }
                     }
+                    assert!(w.air.slabs.is_empty(), "no ragged pieces of pile");
                 }
-                assert!(w.air.slabs.is_empty(), "no ragged pieces of pile");
-            }
-            (biggest, held, before - w.piles[0].pile.volume())
-        };
-        for (deep, sizes) in [(6.0, 2.0..2.5), (40.0, 3.0..3.8)] {
-            let (biggest, held, off) = push(deep);
-            assert!(sizes.contains(&biggest), "off a layer {deep} px deep the biggest grain was {biggest} px");
-            assert!(off > 50.0 && held > 0.6 * off && held < 1.4 * off, "off a layer {deep} px deep came {off} square px, the grains held {held}");
+                (shown / ids.len() as f32, shown, before - w.piles[0].pile.volume())
+            };
+            let [thin, deep] = [6.0, 40.0].map(|d| {
+                let (one, shown, off) = push(d);
+                assert!(off > 50.0 && shown > 0.6 * off && shown < 1.4 * off, "pixels {pixels} of {px_size} px, a layer {d} px deep: {off} square px came off, {shown} were seen to fall");
+                one
+            });
+            assert!(deep > 1.3 * thin || px_size == 8.0 && deep >= thin, "pixels {pixels} of {px_size} px: a grain shows {thin} square px off a thin layer, {deep} off a deep one");
+        }
+    }
+
+    /// What is left over must not be seen as more than it is.
+    #[test]
+    fn a_leftover_smaller_than_a_grain_makes_a_smaller_one() {
+        for pixels in [0.0, 1.0] {
+            let cfg = Settings { pixels, px_size: 1.0, ..quiet() };
+            let mut w = world(&cfg);
+            w.air.grains(&cfg, 5.0, GRAIN[1], Origin { skip: 0, z: 0, y: 0.0 }, |_| [[0.0; 2]; 2]);
+            let shown: f32 = w.air.bits.iter().map(|b| seen(&w, &cfg, b)).sum();
+            assert!(shown > 2.0 && shown < 8.0, "pixels {pixels}: 5 square px of snow show as {shown}");
         }
     }
 
