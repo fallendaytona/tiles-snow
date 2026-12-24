@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "snow-window"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "windows",
 ]
