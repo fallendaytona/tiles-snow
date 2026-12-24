@@ -327,6 +327,23 @@ mod tests {
         Win { id, rect: Rect { l, t, r, b }, ledge: true, pile: None }
     }
 
+    /// Rust and the shaders each write down how a frame is laid out. If the two drift apart, this picture falls apart.
+    #[test]
+    fn a_picture_shows_piles_and_flakes() {
+        let cfg = Settings { amount: 900.0, build: 100.0, max_window: 40.0, max_ground: 40.0, gusts: 0.0, music: 0.0, ..Default::default() };
+        let (mut world, mut desk) = (World::new(&cfg, 3, 1.0), Desktop::default());
+        world.set_screens(&[(Rect { l: 0.0, t: 0.0, r: 600.0, b: 400.0 }, 380.0)]);
+        desk.wins = vec![win(2, 100.0, 200.0, 500.0, 330.0)];
+        world.screens[0].wins = vec![0];
+        (0..(90.0 / TICK) as usize).for_each(|_| world.whole(&cfg, &mut desk.wins, &|_| true, &|_| [-900.0; 2], Music::default()));
+        let all = shoot(&mut Gfx::new().unwrap(), &mut world, &desk, &cfg);
+        let white = |y: usize, x: std::ops::Range<usize>| x.clone().filter(|x| all[(y * 600 + x) * 4 + 1] > 190).count() as f32 / x.len() as f32;
+        assert!(white(197, 120..480) > 0.95, "on the window: {}", white(197, 120..480));
+        assert!(white(376, 5..595) > 0.95, "at the bottom: {}", white(376, 5..595));
+        let sky: f32 = (20..160).map(|y| white(y, 0..600)).sum::<f32>() / 140.0;
+        assert!(sky > 0.001 && sky < 0.2, "in the air: {sky}");
+    }
+
     /// Renders every preset for a person to look at: SNOW_PICTURES=folder cargo test -- --ignored pictures
     #[test]
     #[ignore = "writes pictures"]

@@ -199,3 +199,33 @@ fn inspect(h: HWND) -> Option<(Win, Known)> {
         Some((Win { id: h.0 as isize, rect: s, ledge: !zoomed && !popup, pile: None }, Known { trim, zoomed, caption, topmost: has(WS_EX_TOPMOST), popup }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_windows_mean_for_the_snow() {
+        let r = |l, t, r, b| Rect { l, t, r, b };
+        let m = Monitor { area: r(0.0, 0.0, 1920.0, 1080.0), work: r(0.0, 0.0, 1920.0, 1040.0), main: true, hz: 60.0 };
+        let small = r(300.0, 200.0, 900.0, 700.0);
+        // Its place, then: maximized, title bar, always on top, menu
+        let see = |maximized: f32, all: &[(Rect, [bool; 4])]| {
+            let mut d = Desktop::default();
+            for &(rect, [zoomed, caption, topmost, popup]) in all {
+                d.wins.push(Win { id: 1, rect, ledge: true, pile: None });
+                d.known.push(Known { trim: r(0.0, 0.0, 0.0, 0.0), zoomed, caption, topmost, popup });
+            }
+            let v = d.view(&m, &Settings { maximized, ..Default::default() });
+            (v.full, v.covered, v.wins.len())
+        };
+        let (game, plain, call) = ((m.area, [false; 4]), (small, [false, true, false, false]), (small, [false, true, true, false]));
+        let big = (r(0.0, 0.0, 1920.0, 1040.0), [true, true, false, false]);
+        assert_eq!(see(0.0, &[game, plain]), (true, true, 1), "a game hides the snow");
+        assert_eq!(see(0.0, &[call, game]), (true, true, 2), "and so it does behind a call that stays on top");
+        assert_eq!(see(0.0, &[plain, game]), (false, true, 2), "a normal window in front means nobody is playing");
+        assert_eq!(see(0.0, &[big, plain]), (false, true, 1), "a maximized window is no game");
+        assert_eq!(see(1.0, &[plain, big, plain]), (false, false, 1), "full snow over a maximized window");
+        assert_eq!(see(0.0, &[(m.area, [false, false, true, true]), plain]), (false, false, 1), "the layer behind Alt+Tab is nothing");
+    }
+}
