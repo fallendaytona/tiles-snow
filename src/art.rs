@@ -459,8 +459,8 @@ pub fn book(title: &Font, w: i32, h: i32) -> Canvas {
         c.gem(gx, gy, 11, 11, &ICE);
     }
 
-    let half = title.wide("Snow Window") / 2;
-    c.gilt(title, w / 2 - half, 43, "Snow Window", 22);
+    let half = title.wide("Tiles Snow") / 2;
+    c.gilt(title, w / 2 - half, 43, "Tiles Snow", 22);
     let swirl = flourish();
     c.metal(&swirl, w / 2 + half + 12, 16, [false, false], &GOLD);
     c.metal(&swirl, w / 2 - half - 12 - swirl.w, 16, [true, false], &GOLD);

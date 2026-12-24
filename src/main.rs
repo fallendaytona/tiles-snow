@@ -1,4 +1,4 @@
-//! Snow Window: snow falls over the desktop and piles up on open windows.
+//! Tiles Snow: snow falls over the desktop and piles up on open windows.
 //! This file is the part around the snow: the menu window, the icon next to the clock, starting and stopping.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -217,7 +217,7 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (to, from) in icon.szTip.iter_mut().zip("Snow Window".encode_utf16()) {
+        for (to, from) in icon.szTip.iter_mut().zip("Tiles Snow".encode_utf16()) {
             *to = from;
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -242,7 +242,9 @@ fn cpu_time() -> u64 {
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 /// Where Task Manager notes which of these entries the user allows
 const ALLOWED: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
-const NAME: PCWSTR = w!("Snow Window");
+const NAME: PCWSTR = w!("Tiles Snow");
+/// The name up to 1.6.2
+const OLD: PCWSTR = w!("Snow Window");
 
 /// Installed from the Store? Such an app may not write the registry entry and has a startup task in its package instead.
 fn packaged() -> bool {
@@ -252,7 +254,7 @@ fn packaged() -> bool {
 
 /// The startup task named in packaging/AppxManifest.xml
 fn task() -> windows::core::Result<StartupTask> {
-    StartupTask::GetAsync(h!("SnowWindowStartup"))?.get()
+    StartupTask::GetAsync(h!("TilesSnowStartup"))?.get()
 }
 
 /// None without an entry, otherwise whether it is allowed to do its work.
@@ -264,12 +266,17 @@ fn autostart() -> Option<bool> {
             state => Some(state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy),
         };
     }
+    entry(NAME)
+}
+
+/// The same for the registry entry of this name
+fn entry(name: PCWSTR) -> Option<bool> {
     let (mut note, mut size) = ([0u8; 64], 64);
     unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_err() {
+        if RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_REG_SZ, None, None, None).is_err() {
             return None;
         }
-        _ = RegGetValueW(HKEY_CURRENT_USER, ALLOWED, NAME, RRF_RT_REG_BINARY, None, Some(note.as_mut_ptr().cast()), Some(&mut size));
+        _ = RegGetValueW(HKEY_CURRENT_USER, ALLOWED, name, RRF_RT_REG_BINARY, None, Some(note.as_mut_ptr().cast()), Some(&mut size));
     }
     // Without a note it is allowed. An odd number at the start of the note means it is not.
     Some(note[0] & 1 == 0)
@@ -655,6 +662,13 @@ fn main() -> Result<()> {
         }
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        if let Some(base) = std::env::var_os("APPDATA") {
+            settings::adopt(base.as_ref());
+        }
+        if !packaged() && let Some(allowed) = entry(OLD) && (!allowed || set_autostart(true).is_ok()) {
+            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, OLD);
+            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, ALLOWED, OLD);
+        }
         let cfg = Settings::load("settings").unwrap_or_default();
         *SHARED.cfg.lock().unwrap() = cfg.clone();
         // New random clumps every time
@@ -677,7 +691,7 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_OVERLAPPEDWINDOW, 0, 0, W, H, None, None, me, None)?;
+        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Tiles Snow"), WS_OVERLAPPEDWINDOW, 0, 0, W, H, None, None, me, None)?;
         let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1.0, resized: Vec::new(), due: false, placed: false, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
         new.tray(NIM_ADD);
         APP.set(Some(new));

@@ -1,6 +1,6 @@
 # Third-party notices
 
-`Snow Window.exe` contains code from the following projects, used under the MIT license.
+`Tiles Snow.exe` contains code from the following projects, used under the MIT license.
 
 ## windows-rs (the `windows` crates)
 

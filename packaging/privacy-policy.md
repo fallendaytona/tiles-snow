@@ -1,6 +1,6 @@
-# Snow Window privacy policy
+# Tiles Snow privacy policy
 
-Snow Window does not collect, store or send any personal data. It has no accounts, ads or analytics, and it makes no network connections.
+Tiles Snow does not collect, store or send any personal data. It has no accounts, ads or analytics, and it makes no network connections.
 
 To draw the snow, it looks at these things on your PC. All of it is used in the moment and nothing is recorded or sent anywhere:
 
@@ -8,6 +8,6 @@ To draw the snow, it looks at these things on your PC. All of it is used in the 
 - **The mouse pointer:** where it is, so that it can push the snow around.
 - **The sound your PC is playing:** only while "Music Wind" is on, to find the beat. It works out how loud the sound is and keeps none of it. It does not use the microphone.
 
-It saves only your settings, your saved looks and where its menu window was, in files on your PC (`%APPDATA%\Snow Window`, which Windows may keep inside the app's own folder for the Store version). Uninstalling the Store version removes its own folder.
+It saves only your settings, your saved looks and where its menu window was, in files on your PC (`%APPDATA%\Tiles Snow`, which Windows may keep inside the app's own folder for the Store version). Uninstalling the Store version removes its own folder.
 
 Questions: open an issue at <CONTACT ADDRESS>.

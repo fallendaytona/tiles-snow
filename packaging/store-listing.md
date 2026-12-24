@@ -1,6 +1,6 @@
 # Store listing
 
-**Name:** Snow Window (reserve it first; it may be taken)
+**Name:** Tiles Snow (reserve it first; it may be taken)
 
 **Category:** Personalization. **Price:** free.
 
@@ -34,6 +34,6 @@ After the first start, open the menu from the snowy icon next to the clock.
 
 **Why the app needs runFullTrust** (asked during submission)
 
-Snow Window is a classic desktop (Win32) program. It draws a click-through overlay over the desktop and reads the positions of other windows so that snow can pile up on them.
+Tiles Snow is a classic desktop (Win32) program. It draws a click-through overlay over the desktop and reads the positions of other windows so that snow can pile up on them.
 
 **Still to do in the form:** screenshots (at least one, 1366 x 768 or larger), the age rating questions, and the privacy policy's web address.

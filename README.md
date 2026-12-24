@@ -1,7 +1,7 @@
-# Snow Window
+# Tiles Snow
 
 Snow that falls over the Windows desktop and piles up on open windows and at the bottom of the screen.
-One small program, nothing to install: start `Snow Window.exe` and its menu opens. After that, the menu opens from the icon next to the clock. It resizes, maximizes and snaps like any window.
+One small program, nothing to install: start `Tiles Snow.exe` and its menu opens. After that, the menu opens from the icon next to the clock. It resizes, maximizes and snaps like any window.
 
 ## Build
 
@@ -11,7 +11,7 @@ Needs [Rust](https://rustup.rs). It was made with Rust 1.100 and the GNU toolcha
 cargo build --release
 ```
 
-The new program is `target\release\snow-window.exe`. Quit the running one, then copy it over `Snow Window.exe`.
+The new program is `target\release\tiles-snow.exe`. Quit the running one, then copy it over `Tiles Snow.exe`.
 
 ## Check
 
@@ -24,7 +24,7 @@ cargo test
 The finished program on the real desktop, in less than a minute. It opens test windows and works the menu; mouse and keyboard should rest meanwhile. Your own settings are not touched.
 
 ```
-powershell -ExecutionPolicy Bypass -File scripts\desktop-test.ps1 -Exe target\release\snow-window.exe
+powershell -ExecutionPolicy Bypass -File scripts\desktop-test.ps1 -Exe target\release\tiles-snow.exe
 ```
 
 Pictures of the menu, of every preset and of snow in motion, to look at (about 220 MB, in the folder you name):
@@ -44,8 +44,9 @@ git checkout v1.3.0
 
 ## What it leaves on the PC
 
-- `%APPDATA%\Snow Window`: `settings.ini`, and `slot1.ini` to `slot5.ini` for your saved looks. Plain text; a missing or broken line means the factory setting.
-- With Autostart on, an entry named "Snow Window" under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Switch Autostart off before you delete the program.
+- `%APPDATA%\Tiles Snow`: `settings.ini`, and `slot1.ini` to `slot5.ini` for your saved looks. Plain text; a missing or broken line means the factory setting.
+- Up to 1.6.2 the program was called Snow Window. Its folder and autostart entry are taken over on the first start.
+- With Autostart on, an entry named "Tiles Snow" under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Switch Autostart off before you delete the program.
 
 Each file in `src` says in its first line what it is for.
 

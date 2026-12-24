@@ -1,11 +1,11 @@
 # Tries the finished program on the real desktop: its settings file, its menu, the icon next to the clock, and snow on windows.
 # Takes less than a minute; leave mouse and keyboard alone meanwhile. Your own settings and autostart entry stay as they are.
-#   powershell -ExecutionPolicy Bypass -File scripts\desktop-test.ps1 [-Exe target\release\snow-window.exe] [-Parts "snow, numbers"]
+#   powershell -ExecutionPolicy Bypass -File scripts\desktop-test.ps1 [-Exe target\release\tiles-snow.exe] [-Parts "snow, numbers"]
 param([string]$Exe, [string]$Parts = 'settings, menu, snow, numbers')
 $ErrorActionPreference = 'Stop'
-if (-not $Exe) { $Exe = "$PSScriptRoot\..\Snow Window.exe" }
+if (-not $Exe) { $Exe = "$PSScriptRoot\..\Tiles Snow.exe" }
 $Exe = (Resolve-Path $Exe).Path
-if (Get-Process 'Snow Window', 'snow-window' -ErrorAction SilentlyContinue) { throw 'Snow Window is running. Quit it first: there can only be one.' }
+if (Get-Process 'Tiles Snow', 'tiles-snow', 'Snow Window', 'snow-window' -ErrorAction SilentlyContinue) { throw 'Tiles Snow is running. Quit it first: there can only be one.' }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing @'
@@ -81,8 +81,8 @@ function Overlay { [N]::Find('SnowWindowOverlay', $p.Id) }
 function Shown($h) { [N]::IsWindowVisible($h) }
 function Snow($x, $y, $w, $t) { [N]::Snow((Overlay), $x, $y, $w, $t) }
 function Value($name) { if ((Get-Content $ini -Raw -ErrorAction SilentlyContinue) -match "(?m)^$name = (\S+)") { $Matches[1] } }
-function Autostart { (Get-ItemProperty $run).'Snow Window' }
-function Note { (Get-ItemProperty $allowed -ErrorAction SilentlyContinue).'Snow Window' }     # what Task Manager remembers about that entry
+function Autostart { (Get-ItemProperty $run).'Tiles Snow' }
+function Note { (Get-ItemProperty $allowed -ErrorAction SilentlyContinue).'Tiles Snow' }     # what Task Manager remembers about that entry
 function Hears { $p.Refresh(); [bool]($p.Modules | Where-Object ModuleName -eq 'MMDevAPI.dll') }     # has the app loaded what it takes to look for music?
 # Processor time the app has used so far, in ms. Counts cycles: Windows' usual clock misses work that takes less than 16 ms.
 function Work { $c = [uint64]0; [void][N]::QueryProcessCycleTime($p.Handle, [ref]$c); $c / $perMs }
@@ -123,8 +123,11 @@ $perMs = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $allowed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $autostart = Autostart; $note = Note; $appdata = $env:APPDATA
-$env:APPDATA = Join-Path $env:TEMP 'snow-window-desktop-test'
-$dir = Join-Path $env:APPDATA 'Snow Window'; $ini = Join-Path $dir 'settings.ini'; $slot = Join-Path $dir 'slot1.ini'
+# The program moves an entry under its old name to the new one, so that one is set aside too.
+$oldStart = (Get-ItemProperty $run).'Snow Window'; $oldNote = (Get-ItemProperty $allowed -ErrorAction SilentlyContinue).'Snow Window'
+Remove-ItemProperty $run, $allowed 'Snow Window' -ErrorAction SilentlyContinue
+$env:APPDATA = Join-Path $env:TEMP 'tiles-snow-desktop-test'
+$dir = Join-Path $env:APPDATA 'Tiles Snow'; $ini = Join-Path $dir 'settings.ini'; $slot = Join-Path $dir 'slot1.ini'
 try {
     [void](New-Item -ItemType Directory -Force $dir)
     Remove-Item "$dir\*.ini"
@@ -156,8 +159,8 @@ try {
         Stop-App
 
         Settings 'monitors = 1; amount = 900; capture = 1'
-        Set-ItemProperty $run 'Snow Window' '"C:\old place\Snow Window.exe" --quiet'
-        Set-ItemProperty $allowed 'Snow Window' ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))     # switched off in Task Manager
+        Set-ItemProperty $run 'Tiles Snow' '"C:\old place\Tiles Snow.exe" --quiet'
+        Set-ItemProperty $allowed 'Tiles Snow' ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))     # switched off in Task Manager
         Start-App ''
         Check 'the menu opens on a normal start' (Until { Shown (Menu) })
         Check 'the icon is next to the clock' ([N]::HasIcon((Menu)))
@@ -266,7 +269,9 @@ try {
 } finally {
     if ($p -and -not $p.HasExited) { $p.Kill() }
     $env:APPDATA = $appdata
-    if ($autostart) { Set-ItemProperty $run 'Snow Window' $autostart } else { Remove-ItemProperty $run 'Snow Window' -ErrorAction SilentlyContinue }
-    if ($note) { Set-ItemProperty $allowed 'Snow Window' $note } else { Remove-ItemProperty $allowed 'Snow Window' -ErrorAction SilentlyContinue }
+    if ($oldStart) { Set-ItemProperty $run 'Snow Window' $oldStart }
+    if ($oldNote) { Set-ItemProperty $allowed 'Snow Window' $oldNote }
+    if ($autostart) { Set-ItemProperty $run 'Tiles Snow' $autostart } else { Remove-ItemProperty $run 'Tiles Snow' -ErrorAction SilentlyContinue }
+    if ($note) { Set-ItemProperty $allowed 'Tiles Snow' $note } else { Remove-ItemProperty $allowed 'Tiles Snow' -ErrorAction SilentlyContinue }
 }
 exit [int]($bad -gt 0)

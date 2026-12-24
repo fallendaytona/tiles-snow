@@ -21,13 +21,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "snow-window"
-version = "1.6.2"
-dependencies = [
- "windows",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -36,6 +29,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tiles-snow"
+version = "1.7.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

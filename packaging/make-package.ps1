@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$Publisher,
     [Parameter(Mandatory)][string]$PublisherName,
     [Parameter(Mandatory)][string]$MakeAppx,
-    [string]$Title = 'Snow Window'
+    [string]$Title = 'Tiles Snow'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -17,7 +17,7 @@ $out = "$root\target\package"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory $out | Out-Null
 Copy-Item -Recurse "$PSScriptRoot\Assets" $out
-Copy-Item "$root\target\release\snow-window.exe" "$out\SnowWindow.exe"
+Copy-Item "$root\target\release\tiles-snow.exe" "$out\TilesSnow.exe"
 Copy-Item "$root\LICENSE", "$root\THIRD-PARTY-NOTICES.md" $out
 
 $version = (Select-String '^version = "(.+)"' "$root\Cargo.toml").Matches[0].Groups[1].Value + '.0'
@@ -26,5 +26,5 @@ $values = @{ NAME = $Name; PUBLISHER = $Publisher; PUBLISHERNAME = $PublisherNam
 foreach ($key in $values.Keys) { $text = $text.Replace("@$key@", [Security.SecurityElement]::Escape($values[$key])) }
 [IO.File]::WriteAllText("$out\AppxManifest.xml", $text)
 
-& $MakeAppx pack /o /d $out /p "$root\target\SnowWindow-$version.msix"
+& $MakeAppx pack /o /d $out /p "$root\target\TilesSnow-$version.msix"
 if ($LASTEXITCODE) { throw 'makeappx failed.' }
