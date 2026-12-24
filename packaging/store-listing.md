@@ -1,6 +1,6 @@
 # Store listing
 
-**Name:** Tiles Snow (reserve it first; it may be taken)
+**Name:** Tiles Snow (reserved in Partner Center)
 
 **Category:** Personalization. **Price:** free.
 

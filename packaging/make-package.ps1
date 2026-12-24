@@ -1,10 +1,10 @@
 # Builds the package for the Microsoft Store, unsigned: the Store signs it.
-# -Name, -Publisher and -PublisherName are on the app's "Product identity" page in Partner Center.
-#   powershell -ExecutionPolicy Bypass -File packaging\make-package.ps1 -Name ... -Publisher "CN=..." -PublisherName "..." -MakeAppx <path to makeappx.exe>
+# The identity below is from the app's "Product identity" page in Partner Center.
+#   powershell -ExecutionPolicy Bypass -File packaging\make-package.ps1 -MakeAppx <path to makeappx.exe>
 param(
-    [Parameter(Mandatory)][string]$Name,
-    [Parameter(Mandatory)][string]$Publisher,
-    [Parameter(Mandatory)][string]$PublisherName,
+    [string]$Name = 'Fallendaytona.TilesSnow',
+    [string]$Publisher = 'CN=6F9D59E6-7166-475F-BDE8-8600FC913D09',
+    [string]$PublisherName = 'Fallendaytona',
     [Parameter(Mandatory)][string]$MakeAppx,
     [string]$Title = 'Tiles Snow'
 )
