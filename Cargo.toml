@@ -3,6 +3,7 @@ name = "snow-window"
 version = "1.6.2"
 edition = "2024"
 description = "Snow that falls over the desktop and piles up on windows"
+license = "MIT"
 
 [dependencies]
 

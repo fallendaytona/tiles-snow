@@ -48,3 +48,7 @@ git checkout v1.3.0
 - With Autostart on, an entry named "Snow Window" under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. Switch Autostart off before you delete the program.
 
 Each file in `src` says in its first line what it is for.
+
+## License
+
+[MIT](LICENSE). Libraries built into the program: [notices](THIRD-PARTY-NOTICES.md).
