@@ -2,7 +2,7 @@
 //! It only draws into memory, so tests can press every button.
 
 use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W, page_box};
-use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index};
+use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index, path};
 use crate::sprites::{Rng, lerp};
 use std::{
     io,
@@ -51,6 +51,7 @@ pub enum Item {
     Preset(usize),
     Load(usize),
     Save(usize),
+    Delete(usize),
     NewShapes,
     Autostart,
     Show,
@@ -223,8 +224,9 @@ impl Panel {
                 }
                 for i in 0..SLOTS {
                     let y = TOP + 200 + i as i32 * 27;
-                    add(Load(i), right - 164, y, 76, 21);
-                    add(Save(i), right - 76, y, 76, 21);
+                    add(Load(i), right - 252, y, 76, 21);
+                    add(Save(i), right - 164, y, 76, 21);
+                    add(Delete(i), right - 76, y, 76, 21);
                 }
             }
             8 => {
@@ -285,7 +287,7 @@ impl Panel {
     }
 
     fn enabled(&self, item: Item) -> bool {
-        !matches!(item, Load(i) if self.looks[i].is_none())
+        !matches!(item, Load(i) | Delete(i) if self.looks[i].is_none())
     }
 
     /// Can the keyboard select it? A color is changed through its three channels.
@@ -452,6 +454,13 @@ impl Panel {
                     self.looks[i] = Settings::load(&slot(i));
                 }
             }
+            Delete(i) if self.enabled(item) && self.sure(item) => {
+                match std::fs::remove_file(path(&slot(i))) {
+                    Ok(()) => self.note = Some(format!("Slot {} is empty again.", i + 1)),
+                    Err(e) => self.fail("Could not delete this look", e),
+                }
+                self.looks[i] = Settings::load(&slot(i));
+            }
             NewShapes => return Some(Act::NewShapes),
             Autostart => return Some(Act::Autostart(!self.autostart)),
             Show => self.shown = !self.shown,
@@ -462,7 +471,7 @@ impl Panel {
                 }
             }
             Quit => return Some(Act::Quit),
-            Maximize | Preset(_) | Load(_) | Channel(..) => {}
+            Maximize | Preset(_) | Load(_) | Delete(_) | Channel(..) => {}
         }
         None
     }
@@ -543,6 +552,8 @@ impl Panel {
             Preset(_) => "Switches everything but the Screen and System chapters to this look.",
             Load(_) => "Brings this saved look back.",
             Save(_) => "Keeps the snow as it is now in this slot.",
+            Delete(_) if self.asking(item) => "This saved look will be gone for good. Press again to delete it.",
+            Delete(_) => "Throws this saved look away. It asks first.",
             NewShapes => "Grows a new set of random clumps.",
             Autostart => "Starts the snow, without this menu, when you sign in to Windows.",
             Show => "Off hides all snow and uses almost nothing. The piles are still there when it comes back.",
@@ -641,6 +652,7 @@ impl Panel {
                     self.button(k, s, "Load");
                 }
                 Save(_) => self.button(k, s, "Save"),
+                Delete(_) => self.button(k, s, "Delete"),
                 NewShapes => self.button(k, s, "New Shapes"),
                 Autostart | Show => {
                     let (label, on) = if s.item == Show { ("Show Snow", self.shown) } else { ("Autostart", self.autostart) };

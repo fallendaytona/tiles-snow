@@ -175,16 +175,20 @@ try {
         Check 'a preset asks before it replaces a look made by hand' ((Value 'amount') -eq '950')
         Click 751 266
         Check 'the second click replaces it' (Until { (Value 'amount') -eq '1100' })
-        Click 814 347
+        Click 726 347
         Check 'a look can be saved' (Until { Test-Path $slot })
         Click 542 180
         Check 'a preset replaces a saved look at once' (Until { (Value 'amount') -eq '260' })
-        Click 726 347
+        Click 638 347
         Check 'the saved look can be loaded' (Until { (Value 'amount') -eq '1100' })
-        Click 542 180; $old = (Get-Item $slot).LastWriteTimeUtc; Click 814 347; Wait-For 0.3
+        Click 542 180; $old = (Get-Item $slot).LastWriteTimeUtc; Click 726 347; Wait-For 0.3
         Check 'a saved look is not overwritten by one click' ((Get-Item $slot).LastWriteTimeUtc -eq $old)
-        Click 814 347
+        Click 726 347
         Check 'the second click overwrites it' (Until { (Get-Item $slot).LastWriteTimeUtc -ne $old })
+        Click 814 347; Wait-For 0.3
+        Check 'a saved look is not deleted by one click' (Test-Path $slot)
+        Click 814 347
+        Check 'the second click deletes it' (Until { -not (Test-Path $slot) })
 
         Keys $escape
         Check 'Escape closes the menu, the snow goes on' ((Until { -not (Shown (Menu)) }) -and (Shown (Overlay)))
