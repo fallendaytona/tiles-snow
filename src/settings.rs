@@ -1,6 +1,6 @@
 //! One table describes every setting. The struct, the save file, the presets and the menu rows all come from it.
 
-use std::{env, fs, io, path::PathBuf};
+use std::{env, fs, io, path::PathBuf, thread, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -205,7 +205,16 @@ impl Settings {
 
     /// `name` is "settings" for the live settings or "slot1" and so on for a saved look.
     pub fn load(name: &str) -> Option<Settings> {
-        fs::read_to_string(path(name)).ok().map(|t| Settings::from_text(&t))
+        let read = |_| match fs::read(path(name)) {
+            // 32 means that another program holds the file, such as a virus scanner. It rarely takes long.
+            Err(e) if e.raw_os_error() == Some(32) => {
+                thread::sleep(Duration::from_millis(50));
+                None
+            }
+            got => Some(got.ok()),
+        };
+        let text = (0..20).find_map(read)??;
+        Some(Settings::from_text(&String::from_utf8_lossy(&text)))
     }
 
     /// Writes a new file and swaps it in, so a crash half way never leaves a broken one.
@@ -226,6 +235,7 @@ fn path(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn text_round_trip_keeps_every_value() {
@@ -233,6 +243,25 @@ mod tests {
         s.color_b = 0x01FE7A as f32;
         s.melt = 2.5;
         assert_eq!(Settings::from_text(&s.to_text()), s);
+    }
+
+    #[test]
+    fn files_keep_what_was_saved() {
+        let dir = env::temp_dir().join("snow-window-test");
+        _ = fs::remove_dir_all(&dir);
+        // The only test that reads or writes settings files, and Windows guards its variables itself.
+        unsafe { env::set_var("APPDATA", &dir) };
+        let [a, b] = [1234.0, 55.0].map(|amount| Settings { amount, ..Default::default() });
+        a.save("settings").unwrap();
+        b.save("slot1").unwrap();
+        assert_eq!((Settings::load("settings"), Settings::load("slot1"), Settings::load("slot2")), (Some(a), Some(b), None));
+        // Neither one letter that is not UTF-8 may cost all the others, nor a program that holds the file for a moment.
+        fs::write(path("settings"), b"# gem\xFCtlich\namount = 1234\n").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(path("settings")).unwrap();
+        let load = thread::spawn(|| Settings::load("settings"));
+        thread::sleep(Duration::from_millis(150));
+        drop(held);
+        assert_eq!(load.join().unwrap().unwrap().amount, 1234.0);
     }
 
     #[test]

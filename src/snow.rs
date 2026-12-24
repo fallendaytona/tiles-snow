@@ -184,6 +184,7 @@ impl Flake {
         self.pos = self.mid;
         self.was = self.mid;
         self.push = [0.0; 2];
+        self.turn = self.turn.map(|t| t % TAU);
         self.landed = false;
     }
 
@@ -294,12 +295,14 @@ struct Bit {
 }
 
 /// Where loose snow comes from.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Origin {
     /// The window it fell off, which it must not land on again
     skip: isize,
     /// That window's place in the list. The ones before it hide the snow.
     z: usize,
+    /// How high it lay. It never gets past the first floor below that.
+    y: f32,
 }
 
 /// A piece of a pile that came off whole. It keeps its shape, and crumbles bit by bit as it falls.
@@ -479,6 +482,8 @@ pub struct Screen {
 
 pub struct World {
     pub screens: Vec<Screen>,
+    /// Monitors that are gone. One that was only switched off gets its snow back.
+    away: Vec<Screen>,
     pub piles: Vec<WinPile>,
     air: Air,
     wind: Wind,
@@ -513,11 +518,17 @@ fn hit(wins: &[Win], order: &[usize], piles: &[WinPile], x: f32, [y0, y1]: [f32;
     })
 }
 
+/// The screen on whose floor loose snow at `x` ends up. Where screens stand above each other, that is the first one below the place it comes from.
+fn under(screens: &mut [Screen], x: f32, y: f32, from: Origin) -> Option<&mut Screen> {
+    let holds = |s: &&mut Screen| x >= s.rect.l && x < s.rect.r && from.y <= s.rect.b && y < s.rect.b + 60.0;
+    screens.iter_mut().filter(holds).min_by(|a, b| a.rect.b.total_cmp(&b.rect.b))
+}
+
 impl World {
     pub fn new(cfg: &Settings, seed: u64, scale: f32) -> World {
         let air = Air { rng: Rng::new(seed), bits: vec![], slabs: vec![], sprites: make(cfg, seed), scale };
         let wind = Wind { next: 6.0, side: 1.0, ..Default::default() };
-        World { screens: vec![], piles: vec![], air, wind, time: 0.0, ticks: 0, cursor: None, hand: Hand::default(), lively: 0.0 }
+        World { screens: vec![], away: vec![], piles: vec![], air, wind, time: 0.0, ticks: 0, cursor: None, hand: Hand::default(), lively: 0.0 }
     }
 
     pub fn sprites(&self) -> &[Sprite] {
@@ -532,6 +543,7 @@ impl World {
     /// Replaces the list of monitors. Each is its area and the y its bottom pile rests on.
     pub fn set_screens(&mut self, areas: &[(Rect, f32)]) {
         let mut old = take(&mut self.screens);
+        old.append(&mut self.away);
         for &(rect, floor) in areas {
             // A monitor that did not change keeps its snow.
             if let Some(i) = old.iter().position(|s| s.rect == rect) {
@@ -541,6 +553,7 @@ impl World {
             let ground = Pile::new(rect.width(), CELL * self.air.scale, false, self.air.rng.f());
             self.screens.push(Screen { rect, floor, ground, wins: vec![], covered: false, hidden: false, flakes: vec![] });
         }
+        self.away = old;
         self.wind.span = areas.iter().fold([f32::MAX, f32::MIN], |s, (r, _)| [s[0].min(r.l), s[1].max(r.r)]);
     }
 
@@ -549,7 +562,7 @@ impl World {
         if redraw {
             self.air.sprites = make(cfg, seed);
         }
-        for s in &mut self.screens {
+        for s in self.screens.iter_mut().chain(&mut self.away) {
             s.flakes.iter_mut().for_each(|f| f.style(cfg, &self.air.sprites, self.air.scale));
         }
     }
@@ -562,8 +575,8 @@ impl World {
     }
 
     pub fn clear_piles(&mut self) {
-        let all = self.piles.iter_mut().map(|p| &mut p.pile).chain(self.screens.iter_mut().map(|s| &mut s.ground));
-        all.for_each(Pile::clear);
+        let grounds = self.screens.iter_mut().chain(&mut self.away).map(|s| &mut s.ground);
+        self.piles.iter_mut().map(|p| &mut p.pile).chain(grounds).for_each(Pile::clear);
     }
 
     /// One physics step for all but the loose snow. `dropped` tells whether a window that left the list was closed or minimized.
@@ -627,7 +640,7 @@ impl World {
             }
             let mut p = self.piles.swap_remove(i);
             let all = 0..p.pile.len();
-            self.air.shed(cfg, &mut p.pile, [p.rect.l + INSET, p.rect.t], all, f32::MAX, p.vel.map(|v| v * 0.4), Origin { skip: id, z: p.z });
+            self.air.shed(cfg, &mut p.pile, [p.rect.l + INSET, p.rect.t], all, f32::MAX, p.vel.map(|v| v * 0.4), Origin { skip: id, z: p.z, y: p.rect.t });
         }
         for (z, w) in wins.iter_mut().enumerate().filter(|(_, w)| w.pile.is_some()) {
             let i = self.piles.iter().position(|p| p.id == w.id).unwrap_or_else(|| {
@@ -648,7 +661,7 @@ impl World {
                 let from = (cut.max(0) as usize).min(had);
                 let to = (cut + len as isize).clamp(from as isize, had as isize) as usize;
                 for lost in [0..from, to..had] {
-                    self.air.shed(cfg, &mut p.pile, at, lost, f32::MAX, [0.0; 2], Origin { skip: w.id, z });
+                    self.air.shed(cfg, &mut p.pile, at, lost, f32::MAX, [0.0; 2], Origin { skip: w.id, z, y: at[1] });
                 }
                 p.pile.reshape(cut, len);
                 p.vel = [0.0; 2];
@@ -672,14 +685,14 @@ impl World {
                 for _ in 0..n as usize {
                     let i = (self.air.rng.f() * p.pile.len() as f32) as usize;
                     let v = [vel[0] * self.air.rng.range(0.1, 0.6), vel[1] * 0.3 - self.air.rng.range(20.0, 120.0) * scale];
-                    self.air.dust(cfg, &mut p.pile, at, i..i + 1, 1.5 * scale, v, Origin { skip: 0, z });
+                    self.air.dust(cfg, &mut p.pile, at, i..i + 1, 1.5 * scale, v, Origin { skip: 0, z, y: at[1] });
                 }
             }
             // When the window drops away or stops on its way up, the top of the pile is left in the air.
             let lift = ((vel[1] - before[1]) / scale * shake - 300.0) / 2000.0;
             if lift > 0.0 {
                 let (all, depth) = (0..p.pile.len(), p.pile.peak() * lift.min(0.5));
-                self.air.shed(cfg, &mut p.pile, at, all, depth, [before[0], before[1] * 0.35], Origin { skip: 0, z });
+                self.air.shed(cfg, &mut p.pile, at, all, depth, [before[0], before[1] * 0.35], Origin { skip: 0, z, y: at[1] });
             }
         }
     }
@@ -730,7 +743,7 @@ impl World {
                 let x = at[0] + i as f32 * pile.cell;
                 if pile.top(i) > 2.0 * scale && air.rng.f() < force(x) * 1.6 {
                     let vel = [wind.gust(x) * air.rng.range(0.6, 1.1), air.rng.range(-150.0, -20.0) * scale];
-                    air.dust(cfg, pile, at, i..i + 1, 2.5 * scale, vel, Origin { skip: 0, z });
+                    air.dust(cfg, pile, at, i..i + 1, 2.5 * scale, vel, Origin { skip: 0, z, y: at[1] });
                 }
             }
         };
@@ -779,13 +792,13 @@ impl World {
                 [[at[0] + x, high - rng.f() * size * 0.5], [vel[0] * along, vel[1].min(0.0) * 0.5 - rng.range(0.05, 0.3) * fast.min(1800.0 * scale)]]
             });
         };
-        plow(&mut self.air, &mut s.ground, s.rect.l, s.floor, Origin::default());
+        plow(&mut self.air, &mut s.ground, s.rect.l, s.floor, Origin { skip: 0, z: 0, y: s.floor });
         for (i, &k) in s.wins.iter().enumerate() {
             let r = wins[k].rect;
             let Some(p) = wins[k].pile.map(|i| &mut self.piles[i]) else { continue };
             // A window being dragged takes its snow along with the cursor.
             if p.vel == [0.0; 2] && !s.wins[..i].iter().any(|&f| wins[f].rect.has(at[0], r.t - 1.0)) {
-                plow(&mut self.air, &mut p.pile, r.l + INSET, r.t, Origin { skip: 0, z: k });
+                plow(&mut self.air, &mut p.pile, r.l + INSET, r.t, Origin { skip: 0, z: k, y: r.t });
             }
         }
     }
@@ -920,7 +933,7 @@ impl World {
             let n = s.cols.len();
             let mid = s.pos[0] + n as f32 * cell / 2.0;
             s.high = s.cols.iter().map(|c| c[1]).fold(0.0, f32::max);
-            let Some(q) = self.screens.iter_mut().find(|q| mid >= q.rect.l && mid < q.rect.r && s.pos[1] - s.high < q.rect.b + 60.0) else {
+            let Some(q) = under(&mut self.screens, mid, s.pos[1] - s.high, s.from) else {
                 return false;
             };
             if q.hidden {
@@ -998,7 +1011,7 @@ impl World {
             b.vel[0] += ((self.wind.steady + self.wind.gust(b.pos[0])) * 0.8 - b.vel[0]) * (dt * 2.6).min(1.0);
             b.pos = [0, 1].map(|i| b.pos[i] + b.vel[i] * dt);
             let (x, y0, y1) = (b.pos[0], b.was[1], b.pos[1]);
-            let Some(s) = self.screens.iter_mut().find(|s| x >= s.rect.l && x < s.rect.r && y1 >= s.rect.t - 300.0 && y1 < s.rect.b + 60.0) else {
+            let Some(s) = under(&mut self.screens, x, y1, b.from) else {
                 return false;
             };
             if s.hidden {
@@ -1039,7 +1052,7 @@ impl World {
                 let [vol, push] = take(spill);
                 let speed = push / vol;
                 let (edge, out) = if end == 0 { (p.rect.l, -1.0) } else { (p.rect.r, 1.0) };
-                self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z }, |rng| {
+                self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z, y: p.rect.t }, |rng| {
                     let at = [edge + out * rng.range(0.0, 3.0 + speed.abs() * dt), p.rect.t - rng.range(0.0, 7.0) * scale];
                     [at, [p.vel[0] + speed * rng.range(0.5, 1.0) + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + rng.range(0.0, 60.0) * scale]]
                 });
@@ -1097,7 +1110,7 @@ impl World {
         let (s, fine, tw) = (&self.screens[i], !on(cfg.pixels), cfg.twinkle / 100.0);
         let origin = [s.rect.l, s.rect.t];
         let shown = |f: &&Flake| (!s.covered || f.in_front()) && f.pos[1] + f.half[1] > s.rect.t;
-        let glint = |f: &Flake| if tw > 0.0 { 1.0 - tw * (0.5 + 0.5 * (self.time as f32 * (2.0 + 4.0 * f.r[1]) + f.r[2] * TAU).sin()) } else { 1.0 };
+        let glint = |f: &Flake| if tw > 0.0 { 1.0 - tw * (0.5 + 0.5 * (self.time * (2.0 + 4.0 * f.r[1]) as f64 + (f.r[2] * TAU) as f64).sin() as f32) } else { 1.0 };
         out.clear();
         out.extend(s.flakes.iter().filter(shown).map(|f| f.inst(origin, &self.air.sprites, fine, glint(f))));
         let (scale, px, [r, g, b_]) = (self.air.scale, pixel(cfg, self.air.scale), rgb(cfg.pile_top).map(|c| (c * 255.0) as u8));
@@ -1286,10 +1299,69 @@ mod tests {
         assert!(half(&w, 50.0) > 3.0 && half(&w, 400.0) > 3.0, "the window has snow on {} and {} px", half(&w, 50.0), half(&w, 400.0));
         assert!(w.screens.iter().all(|s| s.ground.volume() > 500.0));
 
-        let before = w.screens[0].ground.volume();
+        let before = [0, 1].map(|i| w.screens[i].ground.volume());
         w.set_screens(&[(SCREEN, 760.0)]);
         go(&mut w, 1.0);
-        assert!(w.screens.len() == 1 && w.screens[0].ground.volume() > before * 0.95, "the monitor that stayed lost its snow");
+        assert!(w.screens.len() == 1 && w.screens[0].ground.volume() > before[0] * 0.95, "the monitor that stayed lost its snow");
+        // It was only switched off for a moment, and meanwhile the user picked another kind of snow.
+        let smooth = Settings { pixels: 0.0, ..cfg.clone() };
+        w.apply(&smooth, 1, true);
+        w.set_screens(&[(SCREEN, 760.0), (second, 710.0)]);
+        assert!(w.screens[1].ground.volume() > before[1] * 0.95, "the monitor that came back lost its snow");
+        let mut drawn = vec![];
+        w.flakes(&smooth, 1, &mut drawn);
+        assert!(!drawn.is_empty());
+        w.set_screens(&[(SCREEN, 760.0)]);
+        w.clear_piles();
+        w.set_screens(&[(SCREEN, 760.0), (second, 710.0)]);
+        assert!(w.screens.iter().all(|s| s.ground.volume() == 0.0), "cleared snow came back");
+    }
+
+    #[test]
+    fn snow_stays_on_its_monitor_when_one_stands_above_the_other() {
+        let upper = Rect { l: 0.0, t: -800.0, r: 1200.0, b: 0.0 };
+        // Without and with a taskbar on the upper one, in both orders Windows may list them, and with a window on either.
+        for case in 0..8 {
+            let (floor, first, top) = ([0.0, -40.0][case & 1], case >> 1 & 1, [-500.0, 30.0][case >> 2]);
+            let cfg = Settings { amount: 3000.0, speed: 400.0, max_ground: 400.0, ..quiet() };
+            let (mut w, mut both) = (World::new(&cfg, 7, 1.0), [(upper, floor), (SCREEN, 760.0)]);
+            both.rotate_left(first);
+            w.set_screens(&both);
+            let home = (top > 0.0) as usize ^ first;
+            w.screens[home].wins = vec![0];
+            let go = |w: &mut World, cfg: &Settings, wins: &mut [Win], seconds: f32| {
+                (0..(seconds / TICK) as usize).for_each(|_| w.whole(cfg, wins, &|_| true, &|_| [-5000.0; 2], Music::default()));
+            };
+            go(&mut w, &cfg, &mut [win(1, 300.0, top, 700.0, top + 200.0)], 20.0);
+            w.screens.iter_mut().for_each(|s| (s.flakes, s.wins) = (vec![], vec![]));
+            // Thin snow below, so nothing can hide a floor that lets something through.
+            w.screens.iter_mut().for_each(|s| s.ground.clear());
+            let pile = w.piles[0].pile.volume();
+            go(&mut w, &Settings { snowing: 0.0, ..cfg }, &mut [], 5.0);
+            let got = [home, 1 - home].map(|i| w.screens[i].ground.volume() / pile);
+            assert!(got[0] > 0.85 && got[1] < 0.005, "floor {floor}, listed {both:?}, window at {top}: its monitor got {}, the other {}", got[0], got[1]);
+            assert!(w.air.slabs.is_empty() && w.air.bits.is_empty());
+        }
+    }
+
+    /// Numbers that only ever grow get coarse: after a week, crystals stopped turning and glints stuttered.
+    #[test]
+    fn flakes_turn_and_glint_as_smoothly_after_months() {
+        let cfg = Settings { pixels: 0.0, spin: 400.0, twinkle: 100.0, speed: 400.0, amount: 100.0, ..quiet() };
+        let mut w = world(&cfg);
+        run(&mut w, &cfg, &mut [], 1.0);
+        w.time = 1e7;
+        w.screens[0].flakes.iter_mut().for_each(|f| f.turn = [1e7; 2]);
+        let (mut jolt, mut old, mut now): (u8, Vec<Inst>, _) = (0, vec![], vec![]);
+        for _ in 0..600 {
+            run(&mut w, &cfg, &mut [], TICK * 1.01);
+            w.flakes(&cfg, 0, &mut now);
+            let jump = |a: &Inst| now.iter().find(|b| b.from == a.to).map_or(0, |b| b.color[3].abs_diff(a.color[3]));
+            jolt = old.iter().map(jump).fold(jolt, u8::max);
+            old.clone_from(&now);
+        }
+        assert!((5..30).contains(&jolt), "a glint changes by {jolt} of 255 from one step to the next");
+        assert!(w.screens[0].flakes.iter().all(|f| f.turn[1].abs() < 1000.0));
     }
 
     #[test]

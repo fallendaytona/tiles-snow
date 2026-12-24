@@ -361,6 +361,16 @@ impl Panel {
         sure
     }
 
+    /// Can the present look be had back? Then it is a preset or a saved one.
+    fn kept(&self) -> bool {
+        let same = |look: &Settings| {
+            let mut mine = self.cfg.clone();
+            mine.adopt(look);
+            mine == self.cfg
+        };
+        self.looks.iter().flatten().any(same) || PRESETS.iter().any(|p| same(&Settings::preset(p.1)))
+    }
+
     fn asking(&self, item: Item) -> bool {
         self.armed.is_some_and(|(i, t)| i == item && t.elapsed() < Duration::from_secs(4))
     }
@@ -371,8 +381,8 @@ impl Panel {
             Close => return Some(Act::Close),
             Set(_) if Self::is_slider(item) => {}
             Set(_) => self.edit(item, |v, _, hi, _| if hi == 1.0 { 1.0 - v } else { v + 1.0 }),
-            Preset(i) => self.cfg.adopt(&Settings::preset(PRESETS[i].1)),
-            Load(i) => {
+            Preset(i) if self.kept() || self.sure(item) => self.cfg.adopt(&Settings::preset(PRESETS[i].1)),
+            Load(i) if self.enabled(item) && (self.kept() || self.sure(item)) => {
                 if let Some(look) = &self.looks[i] {
                     self.cfg.adopt(look);
                 }
@@ -397,7 +407,7 @@ impl Panel {
                 }
             }
             Quit => return Some(Act::Quit),
-            Channel(..) => {}
+            Preset(_) | Load(_) | Channel(..) => {}
         }
         None
     }
@@ -472,6 +482,7 @@ impl Panel {
             Close => "Closes this menu. It keeps snowing; the menu is next to the clock.",
             Set(i) if self.idle(i) => IDLE,
             Set(i) | Channel(i, _) => DEFS[i].help,
+            Preset(_) | Load(_) if self.asking(item) => "The snow as it is now is not saved anywhere. Press again to replace it, or save it below first.",
             Preset(_) => "Switches everything but the Screen and System chapters to this look.",
             Load(_) => "Brings this saved look back.",
             Save(_) => "Keeps the snow as it is now in this slot.",
@@ -742,7 +753,7 @@ impl Panel {
         let look = Settings::preset(PRESETS[i].1);
         let mut mine = self.cfg.clone();
         mine.adopt(&look);
-        let (now, hot) = (mine == self.cfg, self.hover == Some(s.item));
+        let (now, hot, asking) = (mine == self.cfg, self.hover == Some(s.item), self.asking(s.item));
         let (x, y, w, h) = (s.x + 2, s.y + 2, s.w - 4, 52);
         k.page.fill(s.x + 3, s.y + s.h + 1, s.w - 3, 2, PAPER[3]);
         k.page.fade(x, y, w, h, if hot { &[0x4452A0, 0x2E3878, 0x1E2656] } else { &[NIGHT[0], NIGHT[1], NIGHT[3]] });
@@ -794,14 +805,15 @@ impl Panel {
                 (1..5).for_each(|n| dot(-n * 2, -n, 0x6F7CBC));
             }
         }
-        k.page.fade(x, y + h, w, s.h - h - 4, &[NIGHT[2], NIGHT[3]]);
+        k.page.fade(x, y + h, w, s.h - h - 4, if asking { &[RUBY[2], RUBY[3]] } else { &[NIGHT[2], NIGHT[3]] });
         k.page.fill(x, y + h, w, 1, GOLD[3]);
         k.page.edge(s.x, s.y, s.w, s.h, if now || hot { &GOLD } else { &[GOLD[1], GOLD[2], GOLD[2], GOLD[3], GOLD[4]] });
         if self.focus == Some(s.item) {
             k.page.frame(s.x - 3, s.y - 3, s.w + 6, s.h + 6, RUBRIC);
         }
-        k.page.centered(&k.bold, s.x + s.w / 2 + 1, s.y + s.h - 7, PRESETS[i].0, NIGHT[4]);
-        k.page.centered(&k.bold, s.x + s.w / 2, s.y + s.h - 8, PRESETS[i].0, GOLD[if now || hot { 0 } else { 1 }]);
+        let name = if asking { "Sure?" } else { PRESETS[i].0 };
+        k.page.centered(&k.bold, s.x + s.w / 2 + 1, s.y + s.h - 7, name, NIGHT[4]);
+        k.page.centered(&k.bold, s.x + s.w / 2, s.y + s.h - 8, name, GOLD[if now || hot { 0 } else { 1 }]);
         if now {
             k.page.gem(s.x + s.w / 2, s.y, 13, 13, &ICE);
         }
@@ -1001,6 +1013,23 @@ mod tests {
         assert_eq!(click(&mut p, Quit, 5), Some(Act::Quit));
     }
 
+    #[test]
+    fn a_look_tuned_by_hand_is_not_thrown_away_by_one_click() {
+        for item in [Preset(1), Load(0)] {
+            let mut p = panel();
+            p.looks[0] = Some(Settings::preset(PRESETS[1].1));
+            p.cfg.amount = 1234.0;
+            click(&mut p, item, 5);
+            assert_eq!(p.cfg.amount, 1234.0, "{item:?} must ask first");
+            p.draw();
+            assert!(wrap(&p.ink.as_ref().unwrap().slant, p.about(item)).len() <= 2, "the question does not fit in two lines");
+            click(&mut p, item, 5);
+            assert_eq!(p.cfg.amount, 260.0);
+            click(&mut p, Preset(2), 5);
+            assert_eq!(p.cfg.amount, 320.0, "a preset can be had back, so there is nothing to ask");
+        }
+    }
+
     /// Draws every tab for a person to look at: SNOW_PICTURES=folder cargo test -- --ignored tabs
     #[test]
     #[ignore = "writes pictures"]
@@ -1027,6 +1056,10 @@ mod tests {
                     click(&mut p, Save(0), 5);
                     p.hover = Some(Close);
                     shoot(&mut p, "sure".into());
+                    p.cfg.amount = 1234.0;
+                    click(&mut p, Preset(3), 5);
+                    shoot(&mut p, "sure-preset".into());
+                    p.cfg.amount = DEFS[1].default;
                 }
                 2 => {
                     click(&mut p, Channel(index("color_b").unwrap(), 8), 30);

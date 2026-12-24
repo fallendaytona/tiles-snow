@@ -50,6 +50,8 @@ struct App {
     icon: HICON,
     /// When the readout was last worked out, the frames drawn by then and the processor time used
     seen: (Instant, u32, u64),
+    /// What the settings file holds, as far as we know
+    saved: Settings,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -80,8 +82,13 @@ impl App {
 
     fn save(&mut self) {
         _ = unsafe { KillTimer(self.hwnd, SAVE) };
-        if let Err(e) = self.panel.cfg.save("settings") {
-            self.panel.say(format!("Could not save your settings: {e}"));
+        // Above all, the factory settings must not replace a file that could not be read.
+        if self.panel.cfg == self.saved {
+            return;
+        }
+        match self.panel.cfg.save("settings") {
+            Ok(()) => self.saved = self.panel.cfg.clone(),
+            Err(e) => self.panel.say(format!("Could not save your settings: {e}")),
         }
     }
 
@@ -128,8 +135,8 @@ impl App {
         }
     }
 
-    /// Puts the icon next to the clock.
-    fn tray(&self, what: NOTIFY_ICON_MESSAGE) {
+    /// Puts the icon next to the clock, or takes it away. Returns whether Windows did so.
+    fn tray(&self, what: NOTIFY_ICON_MESSAGE) -> bool {
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -144,10 +151,11 @@ impl App {
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         unsafe {
-            _ = Shell_NotifyIconW(what, &icon);
-            if what == NIM_ADD {
+            let done = Shell_NotifyIconW(what, &icon).as_bool();
+            if what != NIM_DELETE {
                 _ = Shell_NotifyIconW(NIM_SETVERSION, &icon);
             }
+            done
         }
     }
 }
@@ -359,8 +367,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER if w.0 == SAVE => _ = app(App::save),
         WM_TIMER if w.0 == SLIM => {
+            // Right after signing in, Explorer can be too busy to take the icon. Then this timer comes again.
+            if app(|a| a.tray(NIM_MODIFY) || a.tray(NIM_ADD)) == Some(true) {
+                _ = KillTimer(h, SLIM);
+            }
             // Most memory by now is start-up code of the graphics driver that never runs again. Windows can have it back.
-            _ = KillTimer(h, SLIM);
             _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
         WM_TIMER => {
@@ -446,7 +457,7 @@ fn main() -> Result<()> {
         };
         RegisterClassExW(&class);
         let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, H, None, None, me, None)?;
-        let new = App { hwnd: h, panel: Panel::open(cfg), zoom: 1, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
+        let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
         new.tray(NIM_ADD);
         APP.set(Some(new));
         _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
