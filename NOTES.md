@@ -1,6 +1,6 @@
 # Snow Window: handover
 
-Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.4.1, tag `v1.4.1`). See README.md for building it.
+Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.5.0, tag `v1.5.0`). See README.md for building it.
 
 ## Next: a Mac version
 
@@ -29,7 +29,7 @@ Not checked on a real Mac yet (verify before relying on it): reading other apps'
 - Pixel snow is 8-bit by default and falls straight. Smooth and 24-bit are choices. 24-bit clumps are single solid pieces.
 - Piles ride along with a dragged window and fall when it closes or is minimized, as pieces of the pile, not dots. No spikes when the cursor plays with them. Falling snow does not run over the sides of a window.
 - Little build-up by default, small pixels, smooth gusts.
-- The menu is a fantasy spell book: pixelated but neat, not chunky. Its sides and bottom can be dragged to resize it (`panel::grip`, `panel::dragged` and `art::resize`, which should carry over).
+- The menu is a fantasy spell book: pixelated but neat, not chunky. It resizes and maximizes like any window and arranges itself to fit (`Panel::fit`, `art::book` and `art::resize`, which should carry over; the window frame is Windows-only code in `main.rs`).
 - As light on processor and memory as possible (Windows: about 23 ms of processor time per second, 5 to 7 MB).
 - Extras wanted: wind that follows music, mouse play, gusts, melting, presets and saved looks, start at login, all monitors, hide from screen sharing. An on/off hotkey was offered and not chosen.
 

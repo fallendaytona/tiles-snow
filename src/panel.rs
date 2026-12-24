@@ -1,7 +1,7 @@
 //! The menu: a book of snow spells, drawn pixel by pixel. This file knows what is where and what it does; art.rs knows how it looks.
 //! It only draws into memory, so tests can press every button.
 
-use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAGE, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W};
+use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W, page_box};
 use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index};
 use crate::sprites::{Rng, lerp};
 use std::{
@@ -11,40 +11,15 @@ use std::{
 
 /// Everything above this line that is no button drags the window.
 const TITLE: i32 = 56;
-/// How close to a side or the bottom, in screen px, a drag resizes the menu, and how close to a lower corner.
-const EDGE: i32 = 8;
-const CORNER: i32 = 22;
-
-/// What dragging from `x`, `y` resizes in a window of `w` by `h` screen px: -1 the left side or 1 the right one,
-/// and whether the bottom. None elsewhere, and on the title bar, which moves the window instead.
-pub fn grip(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, bool)> {
-    let corner = y >= h - CORNER && (x < CORNER || x >= w - CORNER);
-    let side = if x < EDGE || corner && x < CORNER { -1 } else if x >= w - EDGE || corner { 1 } else { 0 };
-    let bottom = y >= h - EDGE || corner;
-    (y * W >= TITLE * w && (side != 0 || bottom)).then_some((side, bottom))
-}
-
-/// The zoom of the menu after what `grip` names has been dragged `dx`, `dy` screen px. It was `zoom` before.
-/// The menu keeps its shape, so at a corner the way that was dragged further decides.
-pub fn dragged(zoom: f32, (side, bottom): (i32, bool), dx: i32, dy: i32) -> f32 {
-    let wider = (side * dx) as f32 / W as f32;
-    let higher = if bottom { dy as f32 / H as f32 } else { 0.0 };
-    zoom + if side == 0 || bottom && higher.abs() > wider.abs() { higher } else { wider }
-}
 pub const SLOTS: usize = 5;
 
 /// Where the names of the settings start, and where the page ends
-const LEFT: i32 = 246;
-const RIGHT: i32 = 852;
+/// Wider than this, what stands on the page stays in its middle: a slider across a whole screen is hard to use.
+const WIDEST: i32 = 860;
 /// The first row of settings
 const TOP: i32 = 137;
 const ROW: i32 = 30;
-/// Sliders and switches start here and are `BAR` wide. Their values stand to the right of them.
-const CONTROL: i32 = 404;
-const BAR: i32 = 260;
-const VALUE: i32 = CONTROL + BAR + 24;
 /// The three small sliders of a color, and how far they are apart
-const CHANNELS: i32 = 560;
 const CHANNEL: i32 = 68;
 const PITCH: i32 = 98;
 
@@ -66,6 +41,9 @@ const HELP: &str = "Point at anything to learn what it does. Type a number for a
 pub enum Item {
     Tab(usize),
     Close,
+    Minimize,
+    /// Windows itself takes the clicks on this one, and offers its layouts when the cursor rests on it.
+    Maximize,
     /// One setting, by its place in `DEFS`
     Set(usize),
     /// Red, green or blue (16, 8 or 0) of a color setting
@@ -86,6 +64,7 @@ use Item::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Close,
+    Minimize,
     NewShapes,
     Autostart(bool),
     Clear,
@@ -118,6 +97,10 @@ struct Spot {
 }
 
 pub struct Panel {
+    /// The picture's size in menu px
+    w: i32,
+    h: i32,
+    pub zoomed: bool,
     pub cfg: Settings,
     pub shown: bool,
     pub autostart: bool,
@@ -142,6 +125,7 @@ struct Ink {
     /// The empty book, and the picture that is shown
     book: Canvas,
     page: Canvas,
+    title: Font,
     body: Font,
     bold: Font,
     head: Font,
@@ -157,6 +141,9 @@ fn slot(i: usize) -> String {
 impl Panel {
     pub fn new(cfg: Settings, looks: [Option<Settings>; SLOTS]) -> Panel {
         Panel {
+            w: W,
+            h: H,
+            zoomed: false,
             cfg,
             shown: true,
             autostart: false,
@@ -184,45 +171,82 @@ impl Panel {
         self.note = Some(if why.is_ascii() { format!("{what}: {why}") } else { format!("{what}: {}{code}", e.kind()) });
     }
 
+    /// Arranges the menu for a picture of this size, but never for less than `W` x `H`.
+    pub fn fit(&mut self, w: i32, h: i32) {
+        (self.w, self.h) = (w.max(W), h.max(H));
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    /// The left and right edge of what stands on the page
+    fn column(&self) -> (i32, i32) {
+        let room = self.w - 294;
+        let wide = room.min(WIDEST);
+        let left = 246 + (room - wide) / 2;
+        (left, left + wide)
+    }
+
+    /// Where sliders and switches start, and how wide they are. Their values stand to the right of them.
+    fn control(&self) -> (i32, i32) {
+        let (left, right) = self.column();
+        (left + 158, right - left - 346)
+    }
+
+    /// Where the three sliders of a color start
+    fn channels(&self) -> i32 {
+        self.column().1 - 292
+    }
+
+    /// How much taller than its smallest the menu is
+    fn down(&self) -> i32 {
+        self.h - H
+    }
+
     /// Everything on the current tab that reacts to the mouse. Drawing and clicking share this one list.
     fn spots(&self) -> Vec<Spot> {
-        let mut all = vec![Spot { item: Close, x: 790, y: 20, w: 28, h: 28 }];
+        let button = |item, x| Spot { item, x: self.w - x, y: 20, w: 24, h: 24 };
+        let mut all = vec![button(Close, 84), button(Maximize, 110), button(Minimize, 136)];
+        let (left, right, channels) = (self.column().0, self.column().1, self.channels());
         let mut add = |item, x, y, w, h| all.push(Spot { item, x, y, w, h });
         for i in 0..TABS.len() {
-            add(Tab(i), 24, 72 + i as i32 * 40, PAGE[0] - 24, 38);
+            add(Tab(i), 24, 72 + i as i32 * 40, page_box(self.w, self.h)[0] - 24, 38);
         }
-        let (x, wide, mut y) = (LEFT - 18, RIGHT + 24 - LEFT, TOP);
+        let (x, wide, mut y) = (left - 18, right + 24 - left, TOP);
+        // Three cards to a row, over the whole width
+        let card = (right - left) / 3;
         match self.tab {
             0 => {
                 for i in 0..PRESETS.len() as i32 {
-                    add(Preset(i as usize), LEFT - 14 + i % 3 * 209, TOP + 3 + i / 3 * 86, 202, 80);
+                    add(Preset(i as usize), left - 14 + i % 3 * (card + 7), TOP + 3 + i / 3 * 86, card, 80);
                 }
                 for i in 0..SLOTS {
                     let y = TOP + 200 + i as i32 * 27;
-                    add(Load(i), RIGHT - 164, y, 76, 21);
-                    add(Save(i), RIGHT - 76, y, 76, 21);
+                    add(Load(i), right - 164, y, 76, 21);
+                    add(Save(i), right - 76, y, 76, 21);
                 }
             }
             8 => {
                 add(Autostart, x, y, wide, ROW);
                 add(Show, x, y + ROW, wide, ROW);
                 for (i, item) in [Clear, Reset, Quit].into_iter().enumerate() {
-                    add(item, LEFT - 6, TOP + 84 + i as i32 * 48, 170, 34);
+                    add(item, left - 6, TOP + 84 + i as i32 * 48, 170, 34);
                 }
             }
             t => {
                 for (i, d) in DEFS.iter().enumerate().filter(|(_, d)| Some(d.page) == TABS[t].1) {
                     match d.kind {
                         Kind::Color => {
-                            add(Set(i), x, y, CHANNELS - 8 - x, ROW);
+                            add(Set(i), x, y, channels - 8 - x, ROW);
                             for c in 0..3 {
-                                add(Channel(i, 16 - 8 * c), CHANNELS - 8 + c as i32 * PITCH, y, PITCH, ROW);
+                                add(Channel(i, 16 - 8 * c), channels - 8 + c as i32 * PITCH, y, PITCH, ROW);
                             }
                         }
                         // Shares its row with a button.
                         _ if d.key == "straight" => {
-                            add(Set(i), x, y, RIGHT - 134 - x, ROW);
-                            add(NewShapes, RIGHT - 126, y + 4, 126, 22);
+                            add(Set(i), x, y, right - 134 - x, ROW);
+                            add(NewShapes, right - 126, y + 4, 126, 22);
                         }
                         _ => add(Set(i), x, y, wide, ROW),
                     }
@@ -231,6 +255,11 @@ impl Panel {
             }
         }
         all
+    }
+
+    /// Is this the button that Windows looks after?
+    pub fn maximizes(&self, x: f32, y: f32) -> bool {
+        self.at(x, y) == Some(Maximize)
     }
 
     /// Does dragging at this place move the window?
@@ -262,7 +291,7 @@ impl Panel {
     /// Can the keyboard select it? A color is changed through its three channels.
     fn selectable(&self, item: Item) -> bool {
         let label = matches!(item, Set(i) if matches!(DEFS[i].kind, Kind::Color));
-        !matches!(item, Tab(_) | Close) && !label && self.enabled(item)
+        !matches!(item, Tab(_) | Close | Minimize | Maximize) && !label && self.enabled(item)
     }
 
     fn at(&self, x: f32, y: f32) -> Option<Item> {
@@ -308,8 +337,8 @@ impl Panel {
     /// Moves a slider's handle to the cursor.
     fn slide(&mut self, item: Item, x: f32) {
         let (from, wide) = match item {
-            Channel(_, shift) => (CHANNELS + 14 + (2 - shift as i32 / 8) * PITCH, CHANNEL),
-            _ => (CONTROL, BAR),
+            Channel(_, shift) => (self.channels() + 14 + (2 - shift as i32 / 8) * PITCH, CHANNEL),
+            _ => self.control(),
         };
         let t = ((x - from as f32) / wide as f32).clamp(0.0, 1.0);
         self.edit(item, |_, lo, hi, step| ((lo + t * (hi - lo)) / step).round() * step);
@@ -346,13 +375,14 @@ impl Panel {
         if self.selectable(item) {
             self.focus = Some(item);
         }
+        let (from, wide) = self.control();
         match item {
             Set(i) => match &DEFS[i].kind {
                 // Clicking the name only selects the row.
-                Kind::Slider(..) if x < CONTROL as f32 - 8.0 || x > (CONTROL + BAR + 8) as f32 => self.held = None,
+                Kind::Slider(..) if x < from as f32 - 8.0 || x > (from + wide + 8) as f32 => self.held = None,
                 Kind::Slider(..) => self.slide(item, x),
-                Kind::Choice(_) if x < CONTROL as f32 - 8.0 => {}
-                Kind::Choice(_) => self.step(item, if x < (CONTROL + 28) as f32 { -1.0 } else { 1.0 }),
+                Kind::Choice(_) if x < from as f32 - 8.0 => {}
+                Kind::Choice(_) => self.step(item, if x < (from + 28) as f32 { -1.0 } else { 1.0 }),
                 _ => return self.activate(item),
             },
             Channel(..) => self.slide(item, x),
@@ -404,6 +434,7 @@ impl Panel {
         match item {
             Tab(i) => self.turn_to(i),
             Close => return Some(Act::Close),
+            Minimize => return Some(Act::Minimize),
             Set(_) if Self::is_slider(item) => {}
             Set(_) => self.edit(item, |v, _, hi, _| if hi == 1.0 { 1.0 - v } else { v + 1.0 }),
             Preset(i) if self.kept() || self.sure(item) => self.cfg.adopt(&Settings::preset(PRESETS[i].1)),
@@ -431,7 +462,7 @@ impl Panel {
                 }
             }
             Quit => return Some(Act::Quit),
-            Preset(_) | Load(_) | Channel(..) => {}
+            Maximize | Preset(_) | Load(_) | Channel(..) => {}
         }
         None
     }
@@ -504,6 +535,8 @@ impl Panel {
         match item {
             Tab(i) => TABS[i].2,
             Close => "Closes this menu. It keeps snowing; the menu is next to the clock.",
+            Minimize => "Puts this menu away on the taskbar.",
+            Maximize => "Fills the screen with this menu, or gives it back its size.",
             Set(i) if self.idle(i) => IDLE,
             Set(i) | Channel(i, _) => DEFS[i].help,
             Preset(_) | Load(_) if self.asking(item) => "The snow as it is now is not saved anywhere. Press again to replace it, or save it below first.",
@@ -519,14 +552,16 @@ impl Panel {
         }
     }
 
-    /// Paints the whole menu. The result is W x H pixels of 0x00RRGGBB.
+    /// Paints the whole menu. The result is `size()` pixels of 0x00RRGGBB.
     pub fn draw(&mut self) -> &[u32] {
         let mut ink = self.ink.take().unwrap_or_else(|| {
-            let book = art::book(&Font::new(32, true, false));
+            let title = Font::new(32, true, false);
+            let book = art::book(&title, self.w, self.h);
             let font = |size, bold, slant| Font::new(size, bold, slant);
             Box::new(Ink {
                 page: book.clone(),
                 book,
+                title,
                 body: font(17, false, false),
                 bold: font(16, true, false),
                 head: font(26, true, false),
@@ -535,46 +570,64 @@ impl Panel {
                 icons: art::icons(),
             })
         });
-        ink.page.0.copy_from_slice(&ink.book.0);
+        if (ink.book.w, ink.book.h) != (self.w, self.h) {
+            ink.book = art::book(&ink.title, self.w, self.h);
+            ink.page = ink.book.clone();
+        }
+        ink.page.pixels.copy_from_slice(&ink.book.pixels);
         self.paint(&mut ink);
-        &self.ink.insert(ink).page.0
+        &self.ink.insert(ink).page.pixels
     }
 
     fn paint(&self, k: &mut Ink) {
         self.chapters(k);
         // The head of the page: the chapter's picture in a painted square, its name, and what it is about
         let (name, _, about) = TABS[self.tab];
-        k.page.fade(232, 77, 42, 42, &[NIGHT[0], NIGHT[1], NIGHT[3]]);
-        k.page.edge(231, 76, 44, 44, &GOLD);
-        k.page.halo(252, 97);
-        k.page.icon(&k.icons[self.tab], 252, 97, Some(&GOLD));
-        k.page.text(&k.head, 288, 98, name, INK);
-        k.page.text(&k.slant, 288, 117, about, SEPIA);
-        k.page.rule(232, 129, 620, SEPIA);
+        let ((left, right), down) = (self.column(), self.down());
+        let (at, wide) = (left - 14, right - left + 14);
+        k.page.fade(at, 77, 42, 42, &[NIGHT[0], NIGHT[1], NIGHT[3]]);
+        k.page.edge(at - 1, 76, 44, 44, &GOLD);
+        k.page.halo(at + 20, 97);
+        k.page.icon(&k.icons[self.tab], at + 20, 97, Some(&GOLD));
+        k.page.text(&k.head, left + 42, 98, name, INK);
+        k.page.text(&k.slant, left + 42, 117, about, SEPIA);
+        k.page.rule(at, 129, wide, SEPIA);
         // Fills the free space on the pages that have some
-        let end = self.spots().iter().filter(|s| !matches!(s.item, Tab(_) | Close)).map(|s| s.y + s.h).max().unwrap_or(0);
-        let r = (462 - end) / 2;
+        let end = self.spots().iter().filter(|s| !matches!(s.item, Tab(_) | Close | Minimize | Maximize)).map(|s| s.y + s.h).max().unwrap_or(0);
+        let r = ((462 + down - end) / 2).min(110);
         if self.tab == 8 {
-            k.page.watermark(762, 368, 86);
+            k.page.watermark(right - 90, 368 + down, 86);
         } else if r > 60 {
-            k.page.watermark(RIGHT - 24 - r, 466 - r, r);
+            k.page.watermark(right - 24 - r, 466 + down - r, r);
         }
         // And its foot: what the thing under the cursor does
-        k.page.rule(232, 477, 620, SEPIA);
+        k.page.rule(at, 477 + down, wide, SEPIA);
         let help = self.note.as_deref().or(self.hover.or(self.focus).map(|i| self.about(i))).unwrap_or(HELP);
-        for (i, line) in wrap(&k.slant, help).iter().take(2).enumerate() {
-            k.page.text(&k.slant, 240, 498 + i as i32 * 19, line, INK);
+        for (i, line) in wrap(&k.slant, help, wide - 8).iter().take(2).enumerate() {
+            k.page.text(&k.slant, at + 8, 498 + down + i as i32 * 19, line, INK);
         }
 
         for s in &self.spots() {
             let hot = self.hover == Some(s.item);
             match s.item {
                 Tab(_) => {}
-                Close => {
-                    k.page.gem(s.x + 14, s.y + 14, 25, 25, if hot { &RUBY } else { &NIGHT });
-                    for d in -4..=4 {
-                        for (x, y) in [(d, d), (d, -d)] {
-                            k.page.fill(s.x + 14 + x, s.y + 14 + y, 2, 1, GOLD[if hot { 0 } else { 1 }]);
+                Close | Minimize | Maximize => {
+                    let (x, y, gold) = (s.x + 12, s.y + 12, GOLD[if hot { 0 } else { 1 }]);
+                    let lit: &[u32; 5] = if s.item == Close { &RUBY } else { &ICE };
+                    k.page.gem(x, y, 21, 21, if hot { lit } else { &NIGHT });
+                    let gold = if hot && s.item != Close { NIGHT[4] } else { gold };
+                    match s.item {
+                        Close => (-4..=4).for_each(|d| [(d, d), (d, -d)].into_iter().for_each(|(i, j)| k.page.fill(x + i, y + j, 2, 1, gold))),
+                        Minimize => k.page.fill(x - 4, y + 3, 10, 2, gold),
+                        // Two sheets, one behind the other
+                        _ if self.zoomed => {
+                            k.page.frame(x - 2, y - 5, 8, 8, gold);
+                            k.page.fill(x - 5, y - 2, 8, 8, NIGHT[2]);
+                            k.page.frame(x - 5, y - 2, 8, 8, gold);
+                        }
+                        _ => {
+                            k.page.frame(x - 4, y - 4, 10, 10, gold);
+                            k.page.fill(x - 4, y - 3, 10, 1, gold);
                         }
                     }
                 }
@@ -583,8 +636,8 @@ impl Panel {
                 Preset(i) => self.card(k, s, i),
                 Load(i) => {
                     let what = self.looks[i].as_ref().map(summary);
-                    k.page.centered(&k.bold, LEFT + 6, s.y + 17, ["I", "II", "III", "IV", "V"][i], RUBRIC);
-                    k.page.text(if what.is_some() { &k.body } else { &k.slant }, LEFT + 26, s.y + 17, what.as_deref().unwrap_or("Empty"), if what.is_some() { INK } else { SEPIA });
+                    k.page.centered(&k.bold, left + 6, s.y + 17, ["I", "II", "III", "IV", "V"][i], RUBRIC);
+                    k.page.text(if what.is_some() { &k.body } else { &k.slant }, left + 26, s.y + 17, what.as_deref().unwrap_or("Empty"), if what.is_some() { INK } else { SEPIA });
                     self.button(k, s, "Load");
                 }
                 Save(_) => self.button(k, s, "Save"),
@@ -592,7 +645,7 @@ impl Panel {
                 Autostart | Show => {
                     let (label, on) = if s.item == Show { ("Show Snow", self.shown) } else { ("Autostart", self.autostart) };
                     self.row(k, s, label, false);
-                    switch(k, s.y + ROW / 2, on);
+                    switch(k, self.control().0, s.y + ROW / 2, on);
                 }
                 Clear | Reset | Quit => {
                     let label = match s.item { Clear => "Clear Piles", Reset => "Reset All", _ => "Quit" };
@@ -602,12 +655,13 @@ impl Panel {
             }
         }
         if self.tab == 0 {
-            k.page.text(&k.bold, LEFT - 6, TOP + 191, "Your own looks", INK);
+            k.page.text(&k.bold, left - 6, TOP + 191, "Your own looks", INK);
         }
     }
 
     /// The list of chapters on the cover, the readout below it and the keys.
     fn chapters(&self, k: &mut Ink) {
+        let (page, down) = (page_box(self.w, self.h), self.down());
         for s in self.spots() {
             let Tab(i) = s.item else { continue };
             let (y, mid) = (s.y, s.y + s.h / 2);
@@ -615,12 +669,12 @@ impl Panel {
                 // A ribbon of the same paper, with a notch at its end
                 for dy in 0..s.h - 4 {
                     let notch = 9 - (dy - (s.h - 5) / 2).abs() * 9 / ((s.h - 5) / 2);
-                    let (l, r) = (s.x + 4 + notch, PAGE[0] + 9);
+                    let (l, r) = (s.x + 4 + notch, page[0] + 9);
                     k.page.fill(l, y + 2 + dy, r - l, 1, if dy < 2 { PAPER[0] } else if dy > s.h - 8 { PAPER[2] } else { PAPER[1] });
                     k.page.fill(l - 1, y + 2 + dy, 2, 1, GOLD[2]);
                 }
-                k.page.fill(s.x + 4, y + 1, PAGE[0] - s.x - 4, 1, GOLD[2]);
-                k.page.fill(s.x + 4, y + s.h - 2, PAGE[0] - s.x - 4, 1, GOLD[3]);
+                k.page.fill(s.x + 4, y + 1, page[0] - s.x - 4, 1, GOLD[2]);
+                k.page.fill(s.x + 4, y + s.h - 2, page[0] - s.x - 4, 1, GOLD[3]);
                 k.page.icon(&k.icons[i], s.x + 32, mid, None);
                 k.page.text(&k.bold, s.x + 54, mid + 6, TABS[i].0, INK);
                 continue;
@@ -634,7 +688,7 @@ impl Panel {
             k.page.text(&k.bold, s.x + 54, mid + 6, TABS[i].0, GOLD[if hot { 0 } else { 1 }]);
         }
         for (i, (name, value)) in ["FPS", "CPU", "RAM"].into_iter().zip(&self.stats).enumerate() {
-            let y = 474 + i as i32 * 22;
+            let y = 474 + down + i as i32 * 22;
             k.page.text(&k.small, 50, y, name, 0x97A3DC);
             k.page.text(&k.small, 176 - k.small.wide(value), y, value, 0xE9E2CF);
             if i < 2 {
@@ -644,24 +698,24 @@ impl Panel {
         let keys = [("Tab", "chapter"), ("^v", "choose"), ("<>", "change"), ("Del", "reset"), ("Esc", "close")];
         let cap = |k: &Ink, key: &str| if key.len() == 2 { 32 } else { k.small.wide(key) + 14 };
         let all: i32 = keys.iter().map(|(key, what)| cap(k, key) + 7 + k.small.wide(what)).sum::<i32>() + 26 * 4;
-        let mut x = PAGE[0] + (PAGE[2] - all) / 2;
+        let mut x = page[0] + (page[2] - all) / 2;
         for (key, what) in keys {
             let w = cap(k, key);
-            k.page.fill(x, 557, w, 19, NIGHT[3]);
-            k.page.edge(x, 557, w, 19, &[GOLD[2], GOLD[3], GOLD[3], GOLD[4], NIGHT[4]]);
+            k.page.fill(x, 557 + down, w, 19, NIGHT[3]);
+            k.page.edge(x, 557 + down, w, 19, &[GOLD[2], GOLD[3], GOLD[3], GOLD[4], NIGHT[4]]);
             match key {
                 "^v" | "<>" => {
                     for n in 0..5 {
                         // Two small triangles
                         for m in -n..=n {
                             let points = if key == "^v" { [(x + 10 + m, 564 + n), (x + 21 + m, 568 - n)] } else { [(x + 7 + n, 566 + m), (x + 24 - n, 566 + m)] };
-                            points.iter().for_each(|&(x, y)| k.page.set(x, y, GOLD[1]));
+                            points.iter().for_each(|&(x, y)| k.page.set(x, y + down, GOLD[1]));
                         }
                     }
                 }
-                _ => _ = k.page.text(&k.small, x + 7, 571, key, GOLD[1]),
+                _ => _ = k.page.text(&k.small, x + 7, 571 + down, key, GOLD[1]),
             }
-            x = k.page.text(&k.small, x + w + 7, 571, what, 0x97A3DC) + 26;
+            x = k.page.text(&k.small, x + w + 7, 571 + down, what, 0x97A3DC) + 26;
         }
     }
 
@@ -673,19 +727,21 @@ impl Panel {
         };
         let focused = mine(self.focus);
         if focused || mine(self.hover) {
-            k.page.tint([s.x, s.y + 1, RIGHT + 6 - s.x, ROW - 2], 0xFFFFFF, 0.55, 14);
+            k.page.tint([s.x, s.y + 1, self.column().1 + 6 - s.x, ROW - 2], 0xFFFFFF, 0.55, 14);
         }
-        let mid = s.y + ROW / 2;
+        let (mid, left) = (s.y + ROW / 2, self.column().0);
         if focused {
-            k.page.gem(LEFT - 10, mid, 7, 7, &RUBY);
+            k.page.gem(left - 10, mid, 7, 7, &RUBY);
         } else if changed {
-            k.page.gem(LEFT - 10, mid, 5, 5, &GOLD);
+            k.page.gem(left - 10, mid, 5, 5, &GOLD);
         }
-        k.page.text(&k.body, LEFT, mid + 5, label, if focused { RUBRIC } else { INK });
+        k.page.text(&k.body, left, mid + 5, label, if focused { RUBRIC } else { INK });
     }
 
     fn setting(&self, k: &mut Ink, s: &Spot, i: usize) {
         let (d, v, mid) = (&DEFS[i], self.cfg.get(i), s.y + ROW / 2);
+        let (at, wide) = self.control();
+        let after = at + wide + 24;
         let (hot, held) = (self.hover == Some(s.item), self.held == Some(s.item));
         self.row(k, s, d.label, v != d.default);
         match &d.kind {
@@ -693,42 +749,42 @@ impl Panel {
                 let part = |v: f32| (v - lo) / (hi - lo);
                 // Bars that go below zero grow from the middle.
                 let zero = part(lo.max(0.0).min(*hi));
-                slider(k, [CONTROL, mid, BAR], [part(v).min(zero), part(v).max(zero), part(v)], &ICE, hot || held);
+                slider(k, [at, mid, wide], [part(v).min(zero), part(v).max(zero), part(v)], &ICE, hot || held);
                 if *lo < 0.0 {
-                    k.page.gem(CONTROL + (zero * BAR as f32) as i32, mid + 9, 3, 3, &GOLD);
+                    k.page.gem(at + (zero * wide as f32) as i32, mid + 9, 3, 3, &GOLD);
                 }
                 let typing = self.focus == Some(s.item) && !self.typed.is_empty();
                 let value = if typing { format!("{}_", self.typed) } else { format!("{v}{unit}") };
-                k.page.text(&k.bold, VALUE, mid + 5, &value, if typing { RUBRIC } else { INK });
+                k.page.text(&k.bold, after, mid + 5, &value, if typing { RUBRIC } else { INK });
             }
-            Kind::Toggle => switch(k, mid, v > 0.5),
+            Kind::Toggle => switch(k, at, mid, v > 0.5),
             Kind::Choice(names) => {
-                k.page.tint([CONTROL + 14, mid - 11, BAR - 28, 23], PAPER[0], 0.8, 30);
+                k.page.tint([at + 14, mid - 11, wide - 28, 23], PAPER[0], 0.8, 30);
                 let point = art::arrow(13);
                 let tones = if hot { &GOLD } else { &[GOLD[1], GOLD[2], GOLD[2], GOLD[3], GOLD[4]] };
-                k.page.metal(&point, CONTROL + 4, mid - 6, [true, false], tones);
-                k.page.metal(&point, CONTROL + BAR - 11, mid - 6, [false; 2], tones);
-                k.page.centered(&k.bold, CONTROL + BAR / 2, mid + 5, names[v as usize], INK);
+                k.page.metal(&point, at + 4, mid - 6, [true, false], tones);
+                k.page.metal(&point, at + wide - 11, mid - 6, [false; 2], tones);
+                k.page.centered(&k.bold, at + wide / 2, mid + 5, names[v as usize], INK);
                 for n in 0..names.len() as i32 {
                     let now = n == v as i32;
-                    k.page.gem(VALUE + 6 + n * 15, mid, if now { 9 } else { 5 }, if now { 9 } else { 5 }, if now { &ICE } else { &STONE });
+                    k.page.gem(after + 6 + n * 15, mid, if now { 9 } else { 5 }, if now { 9 } else { 5 }, if now { &ICE } else { &STONE });
                 }
             }
             Kind::Color => {
                 let typing = matches!(self.focus, Some(Channel(at, _)) if at == i) && !self.typed.is_empty();
-                k.page.fill(CONTROL + 2, mid - 9, 44, 18, v as u32);
-                k.page.edge(CONTROL, mid - 11, 48, 22, &GOLD);
+                k.page.fill(at + 2, mid - 9, 44, 18, v as u32);
+                k.page.edge(at, mid - 11, 48, 22, &GOLD);
                 let code = if typing { format!("{}_", self.typed) } else { format!("{:06X}", v as u32) };
-                k.page.text(&k.bold, CONTROL + 62, mid + 5, &code, if typing { RUBRIC } else { INK });
+                k.page.text(&k.bold, at + 62, mid + 5, &code, if typing { RUBRIC } else { INK });
             }
         }
         if self.idle(i) {
             // Mostly paper again
             for y in s.y..s.y + s.h {
-                for at in (y * W + s.x) as usize..(y * W + s.x + s.w) as usize {
+                for at in (y * self.w + s.x) as usize..(y * self.w + s.x + s.w) as usize {
                     let half = |a: u32, b: u32| (a >> 1 & 0x7F7F7F) + (b >> 1 & 0x7F7F7F);
-                    let faint = half(k.page.0[at], k.book.0[at]);
-                    k.page.0[at] = half(faint, half(faint, k.book.0[at]));
+                    let faint = half(k.page.pixels[at], k.book.pixels[at]);
+                    k.page.pixels[at] = half(faint, half(faint, k.book.pixels[at]));
                 }
             }
         }
@@ -742,7 +798,7 @@ impl Panel {
             ("G", [0xE4FFE0, 0x9BE59A, 0x4FAE5C, 0x2D7340, 0x143821]),
             ("R", [0xFFE4DC, 0xFFA595, 0xDE5A4E, 0x97303A, 0x44141F]),
         ][shift as usize / 8];
-        let x = CHANNELS + (2 - shift as i32 / 8) * PITCH;
+        let x = self.channels() + (2 - shift as i32 / 8) * PITCH;
         k.page.text(&k.bold, x - 3, mid + 5, name, if focused { RUBRIC } else { SEPIA });
         slider(k, [x + 14, mid, CHANNEL], [0.0, v, v], &tones, focused || self.hover == Some(s.item) || self.held == Some(s.item));
     }
@@ -783,7 +839,7 @@ impl Panel {
         k.page.fade(x, y, w, h, if hot { &[0x4452A0, 0x2E3878, 0x1E2656] } else { &[NIGHT[0], NIGHT[1], NIGHT[3]] });
         let clip = |px: i32, py: i32| px >= x && px < x + w && py >= y && py < y + h;
         // A small window with snow on it
-        let (wx, wy) = (x + 112, y + 28);
+        let (wx, wy) = (x + w - 86, y + 28);
         k.page.fill(wx, wy, 58, 24, 0x7C89D6);
         k.page.fill(wx + 1, wy + 6, 56, 18, 0x10142C);
         k.page.fill(wx + 1, wy + 1, 56, 4, 0x4A57A4);
@@ -865,8 +921,8 @@ fn slider(k: &mut Ink, [x, mid, w]: [i32; 3], ends: [f32; 3], tones: &[u32; 5], 
 }
 
 /// A stone in a golden setting. It glows and lies to the right when something is on.
-fn switch(k: &mut Ink, mid: i32, on: bool) {
-    let (x, w) = (CONTROL, 46);
+fn switch(k: &mut Ink, x: i32, mid: i32, on: bool) {
+    let w = 46;
     for dy in -9..=9i32 {
         // Round ends
         let cut = 9 - ((100 - dy * dy) as f32).sqrt() as i32;
@@ -882,10 +938,10 @@ fn switch(k: &mut Ink, mid: i32, on: bool) {
 }
 
 /// Breaks help text into lines that fit the page.
-fn wrap(font: &Font, text: &str) -> Vec<String> {
+fn wrap(font: &Font, text: &str, wide: i32) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split(' ') {
-        if font.wide(lines.last().unwrap()) + font.wide(word) > RIGHT - 240 {
+        if font.wide(lines.last().unwrap()) + font.wide(word) > wide {
             lines.push(String::new());
         }
         *lines.last_mut().unwrap() += &format!("{word} ");
@@ -939,9 +995,10 @@ mod tests {
                 let before = p.cfg.clone();
                 // The far end of the bar, or the right arrow, or anywhere on a switch
                 let start = p.spots().iter().find(|s| s.item == item).unwrap().x;
-                click(&mut p, item, if let Channel(..) = item { 40 } else { CONTROL + BAR - start });
+                let (at, wide) = p.control();
+                click(&mut p, item, if let Channel(..) = item { 40 } else { at + wide - start });
                 if p.cfg == before {
-                    click(&mut p, item, CONTROL + 2 - start);
+                    click(&mut p, item, at + 2 - start);
                 }
                 assert_ne!(p.cfg, before, "a click does not change {}", DEFS[i].key);
                 p.key(Key::Reset);
@@ -964,56 +1021,40 @@ mod tests {
         let mut p = panel();
         p.draw();
         let ink = p.ink.take().unwrap();
-        for t in 0..TABS.len() {
-            p.tab = t;
-            let spots = p.spots();
-            for (i, a) in spots.iter().enumerate() {
-                assert!(a.x >= 8 && a.x + a.w <= PAGE[0] + PAGE[2] && a.y >= 8 && a.y + a.h <= 474, "{:?} sticks out", a.item);
-                for b in &spots[i + 1..] {
-                    let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
-                    assert!(apart, "{:?} overlaps {:?}", a.item, b.item);
+        // The smallest, a wide one, a tall one, and a whole screen
+        for (w, h) in [(W, H), (1300, H), (W, 1100), (2560, 1392)] {
+            p.fit(w, h);
+            assert_eq!(p.draw().len(), (w * h) as usize);
+            for t in 0..TABS.len() {
+                p.tab = t;
+                let spots = p.spots();
+                let [x, _, wide, high] = page_box(w, h);
+                for (i, a) in spots.iter().enumerate() {
+                    assert!(a.x >= 8 && a.x + a.w <= x + wide && a.y >= 8 && a.y + a.h <= 62 + high, "{:?} sticks out at {w}", a.item);
+                    for b in &spots[i + 1..] {
+                        let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+                        assert!(apart, "{:?} overlaps {:?} at {w}", a.item, b.item);
+                    }
                 }
             }
         }
+        p.fit(10, 10);
+        assert_eq!(p.size(), (W, H));
+        let ((left, right), (at, bar)) = (p.column(), p.control());
+        let value = at + bar + 24;
         let help = DEFS.iter().map(|d| d.help).chain(TABS.iter().map(|t| t.2)).chain([HELP, IDLE]);
-        help.for_each(|h| assert!(h.is_ascii() && wrap(&ink.slant, h).len() <= 2, "does not fit in two lines: {h}"));
+        help.for_each(|h| assert!(h.is_ascii() && wrap(&ink.slant, h, right - left + 6).len() <= 2, "does not fit in two lines: {h}"));
         for d in DEFS {
-            assert!(LEFT + ink.body.wide(d.label) < CONTROL - 12, "{} is too long", d.label);
+            assert!(left + ink.body.wide(d.label) < at - 12, "{} is too long", d.label);
             match &d.kind {
                 Kind::Slider(lo, hi, step, unit) => {
                     for v in [*lo, *hi, lo + step] {
-                        assert!(VALUE + ink.bold.wide(&format!("{v}{unit}")) <= RIGHT + 6, "{}: {v} is too long", d.key);
+                        assert!(value + ink.bold.wide(&format!("{v}{unit}")) <= right + 6, "{}: {v} is too long", d.key);
                     }
                     assert!((lo / step).fract() == 0.0 && (hi / step).fract() == 0.0, "{} ends between two steps", d.key);
                 }
-                Kind::Choice(names) => names.iter().for_each(|n| assert!(ink.bold.wide(n) < BAR - 60, "{n} is too long")),
+                Kind::Choice(names) => names.iter().for_each(|n| assert!(ink.bold.wide(n) < bar - 60, "{n} is too long")),
                 _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn the_menu_is_resized_by_its_sides_and_bottom() {
-        assert_eq!(grip(450, 300, 900, 600), None);
-        assert_eq!([grip(2, 300, 900, 600), grip(897, 300, 900, 600), grip(450, 597, 900, 600)], [Some((-1, false)), Some((1, false)), Some((0, true))]);
-        assert_eq!([grip(10, 585, 900, 600), grip(885, 585, 900, 600)], [Some((-1, true)), Some((1, true))]);
-        assert_eq!(grip(897, 20, 900, 600), None, "the title bar moves the window");
-        assert_eq!(dragged(1.0, (1, false), 90, 500), 1.1);
-        assert_eq!(dragged(1.0, (-1, false), 90, 0), 0.9);
-        assert_eq!(dragged(1.0, (0, true), 500, 120), 1.2);
-        assert_eq!(dragged(1.0, (1, true), 10, 120), 1.2);
-        assert_eq!(dragged(1.0, (-1, true), -180, 6), 1.2);
-        // Nothing to click lies where a drag would resize, not even in the smallest menu.
-        let mut p = panel();
-        for t in 0..TABS.len() {
-            p.tab = t;
-            for s in p.spots() {
-                for zoom in [0.6, 1.0, 2.5] {
-                    let at = |v: i32| (v as f32 * zoom) as i32;
-                    for (x, y) in [(at(s.x), at(s.y + s.h) - 1), (at(s.x + s.w) - 1, at(s.y + s.h) - 1), (at(s.x), at(s.y)), (at(s.x + s.w) - 1, at(s.y))] {
-                        assert_eq!(grip(x, y, at(W), at(H)), None, "{:?} at {zoom}", s.item);
-                    }
-                }
             }
         }
     }
@@ -1083,7 +1124,7 @@ mod tests {
             click(&mut p, item, 5);
             assert_eq!(p.cfg.amount, 1234.0, "{item:?} must ask first");
             p.draw();
-            assert!(wrap(&p.ink.as_ref().unwrap().slant, p.about(item)).len() <= 2, "the question does not fit in two lines");
+            assert!(wrap(&p.ink.as_ref().unwrap().slant, p.about(item), 612).len() <= 2, "the question does not fit in two lines");
             click(&mut p, item, 5);
             assert_eq!(p.cfg.amount, 260.0);
             click(&mut p, Preset(2), 5);
@@ -1108,7 +1149,7 @@ mod tests {
             p.point(x[0] as f32, (x[1] + 2 * ROW) as f32);
             let shoot = |p: &mut Panel, name: String| {
                 let all: Vec<u8> = p.draw().iter().flat_map(|c| (c | 0xFF00_0000).to_le_bytes()).collect();
-                Gfx::save(&name, W as usize, &all);
+                Gfx::save(&name, p.size().0 as usize, &all);
             };
             shoot(&mut p, format!("tab{t}"));
             match t {

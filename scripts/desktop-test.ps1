@@ -19,7 +19,9 @@ public static class N {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int process);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Box b);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Box b);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Spot p);
+  public static Box Inside(IntPtr h) { Box b; GetClientRect(h, out b); var o = new Spot(); ClientToScreen(h, ref o); b.l = o.x; b.t = o.y; return b; }
   [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Spot p);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint which);
@@ -87,7 +89,7 @@ function Work { $c = [uint64]0; [void][N]::QueryProcessCycleTime($p.Handle, [ref
 function Memory { $p.Refresh(); $p.WorkingSet64 / 1MB }
 
 # What Windows would send the menu for a mouse or a key. Positions are in the menu's own 900 x 600 pixels. Works while it is hidden, too.
-function Place($x, $y) { $b = New-Object N+Box; [void][N]::GetWindowRect((Menu), [ref]$b); $z = ($b.r - $b.l) / 900; [int]($x * $z), [int]($y * $z), $b.l, $b.t }
+function Place($x, $y) { $b = [N]::Inside((Menu)); $z = $b.r / 900; [int]($x * $z), [int]($y * $z), $b.l, $b.t }
 function Post($m, $w = 0, $l = 0) { [void][N]::PostMessage((Menu), $m, [IntPtr]$w, [IntPtr]$l) }
 function Click($x, $y) { $x, $y, $null = Place $x $y; foreach ($m in 0x200, 0x201, 0x202) { Post $m 0 ($y * 65536 + $x) }; Wait-For 0.1 }
 function Keys { $args | ForEach-Object { Post 0x100 $_ }; Wait-For 0.1 }
@@ -161,7 +163,8 @@ try {
         Check 'the icon is next to the clock' ([N]::HasIcon((Menu)))
         $a = [uint32]0
         Check 'Hide on Share keeps the snow out of captures' (Until { [void][N]::GetWindowDisplayAffinity((Overlay), [ref]$a); $a -eq 17 })
-        Check 'the title can be dragged, the close button and the content cannot' (((Part 200 20), (Part 845 25), (Part 804 34), (Part 500 300), (Part 100 91)) -join '' -eq '22111')
+        Check 'the title can be dragged, the close button and the content cannot' (((Part 200 20), (Part 862 30), (Part 828 32), (Part 500 300), (Part 100 91)) -join '' -eq '22111')
+        Check 'Windows resizes the menu at its sides, bottom and top, and looks after its maximize button' (((Part -3 300), (Part 902 300), (Part 450 602), (Part 450 2), (Part 802 32)) -join ' ' -eq '10 11 15 12 9')
 
         Tab '8-Bit'; Click 655 152
         Check 'a click changes a setting' (Until { (Value 'pixels') -eq '1' })

@@ -23,6 +23,7 @@ use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Instant, SystemTime};
 use windows::Win32::{
+    Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     Foundation::*,
     Graphics::Gdi::*,
     System::{LibraryLoader::GetModuleHandleW, Power::*, ProcessStatus::*, Registry::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
@@ -49,10 +50,10 @@ struct App {
     zoom: f32,
     /// The menu at a size that is no whole multiple of its own
     resized: Vec<u32>,
-    /// A side or corner is being dragged: what, where the cursor and the window were then, and the zoom
-    drag: Option<((i32, bool), POINT, RECT, f32)>,
-    /// The size was changed with the mouse button down and follows when it is up
+    /// The zoom was changed with the mouse button down and follows when it is up
     due: bool,
+    /// Has the window been given its place yet?
+    placed: bool,
     wheel: f32,
     icon: HICON,
     /// When the readout was last worked out, the frames drawn by then and the processor time used
@@ -74,7 +75,7 @@ impl App {
         let new = &self.panel.cfg;
         let mut live = SHARED.cfg.lock().unwrap();
         if *live != *new {
-            let resized = live.menu_scale != new.menu_scale;
+            let resized = live.menu_zoom != new.menu_zoom;
             *live = new.clone();
             drop(live);
             SHARED.version.fetch_add(1, Relaxed);
@@ -84,7 +85,7 @@ impl App {
                 if unsafe { GetCapture() } == self.hwnd {
                     self.due = true;
                 } else {
-                    self.zoom = self.place(false);
+                    self.place();
                 }
             }
         }
@@ -104,54 +105,86 @@ impl App {
         }
     }
 
-    /// Sizes the menu for its monitor. `fresh` puts it in the middle of the one with the cursor.
-    fn place(&self, fresh: bool) -> f32 {
-        unsafe {
-            let (mut at, mut r) = (POINT::default(), RECT::default());
-            _ = GetCursorPos(&mut at);
-            _ = GetWindowRect(self.hwnd, &mut r);
-            let monitor = if fresh { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-            let (work, scale, fits) = room(monitor);
-            let (w, h) = size((self.panel.cfg.menu_scale / 100.0 * scale).min(fits));
-            let (x, y) = if fresh { ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2) } else { (r.left, r.top) };
-            let (x, y) = (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top));
-            _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            w as f32 / W as f32
-        }
+    /// The zoom that was asked for, or else the biggest at which the whole menu fits on `monitor`.
+    fn zoom_on(&self, monitor: HMONITOR) -> f32 {
+        let (_, scale, fits) = room(monitor);
+        (self.panel.cfg.menu_zoom / 100.0 * scale).min(fits)
     }
 
-    /// Takes hold of a side or corner, if the cursor is on one. `at` is its place in the window.
-    fn take_hold(&mut self, at: (i32, i32)) -> bool {
-        let (w, h) = size(self.zoom);
-        let Some(grip) = panel::grip(at.0, at.1, w, h) else { return false };
-        let (mut from, mut r) = (POINT::default(), RECT::default());
-        unsafe {
-            _ = GetCursorPos(&mut from);
-            _ = GetWindowRect(self.hwnd, &mut r);
-        }
-        self.drag = Some((grip, from, r, self.zoom));
-        true
+    /// The least size of the window, which holds the smallest menu
+    fn smallest(&self) -> (i32, i32) {
+        let edge = border(self.hwnd);
+        ((W as f32 * self.zoom).ceil() as i32 + 2 * edge, (H as f32 * self.zoom).ceil() as i32 + edge)
     }
 
-    /// Sizes the menu after the cursor, if a side or corner is being dragged.
-    fn pull(&mut self) -> bool {
-        let Some((grip, from, start, was)) = self.drag else { return false };
+    /// Works out the zoom and sees to it that the window is big enough for it. The first time, the window goes back to where
+    /// it was left, or else into the middle of the monitor with the cursor. Returns how to show it then.
+    fn place(&mut self) -> SHOW_WINDOW_CMD {
+        let mut show = SW_SHOW;
         unsafe {
-            let mut at = POINT::default();
-            _ = GetCursorPos(&mut at);
-            let (_, scale, fits) = room(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
-            let zoom = panel::dragged(was, grip, at.x - from.x, at.y - from.y).min(fits);
-            // The setting holds the size in whole percent and keeps it within its limits.
-            let key = settings::index("menu_scale").unwrap();
-            self.panel.cfg.set(key, (zoom / scale * 100.0).round());
-            let (w, h) = size((self.panel.cfg.menu_scale / 100.0 * scale).min(fits));
-            // The side across from the dragged one stays where it is.
-            let x = if grip.0 < 0 { start.right - w } else { start.left };
-            _ = SetWindowPos(self.hwnd, None, x, start.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            self.zoom = w as f32 / W as f32;
+            if !std::mem::replace(&mut self.placed, true) {
+                if let Some((r, max)) = remembered() {
+                    let at = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: r, ..Default::default() };
+                    _ = SetWindowPlacement(self.hwnd, &at);
+                    if max {
+                        show = SW_SHOWMAXIMIZED;
+                    }
+                } else {
+                    let mut at = POINT::default();
+                    _ = GetCursorPos(&mut at);
+                    let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+                    let work = room(monitor).0;
+                    // Onto that monitor first: its scaling says how thick the borders are.
+                    _ = SetWindowPos(self.hwnd, None, work.left, work.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    self.zoom = self.zoom_on(monitor);
+                    let (w, h) = self.smallest();
+                    _ = SetWindowPos(self.hwnd, None, (work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            self.zoom = self.zoom_on(monitor);
+            let ((w, h), mut r) = (self.smallest(), RECT::default());
+            _ = GetWindowRect(self.hwnd, &mut r);
+            if !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() && (r.right - r.left < w || r.bottom - r.top < h) {
+                let (work, w, h) = (room(monitor).0, w.max(r.right - r.left), h.max(r.bottom - r.top));
+                let (x, y) = (r.left.min(work.right - w).max(work.left), r.top.min(work.bottom - h).max(work.top));
+                _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             _ = InvalidateRect(self.hwnd, None, false);
         }
-        true
+        show
+    }
+
+    /// Notes where the window is, for the next time the app runs.
+    fn remember(&self) {
+        let mut at = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if !self.placed || unsafe { GetWindowPlacement(self.hwnd, &mut at) }.is_err() {
+            return;
+        }
+        let max = unsafe { IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() && at.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 };
+        let (r, file) = (at.rcNormalPosition, settings::path("window"));
+        // Nothing is lost if this fails: the menu then opens in the middle of the screen.
+        _ = std::fs::create_dir_all(file.parent().unwrap());
+        _ = std::fs::write(file, format!("{} {} {} {} {}\n", r.left, r.top, r.right, r.bottom, max as u8));
+    }
+
+    /// Arranges the menu for the window as it is now. Returns the size of its picture and the size that is shown at.
+    fn view(&mut self) -> ((i32, i32), (i32, i32)) {
+        let mut r = RECT::default();
+        _ = unsafe { GetClientRect(self.hwnd, &mut r) };
+        // At whole multiples Windows repeats the pixels itself, and the picture may reach a little past the window.
+        let (zoom, whole) = (self.zoom, self.zoom.fract() == 0.0);
+        let side = |px: i32| if whole { (px as f32 / zoom).ceil() as i32 } else { (px as f32 / zoom).round() as i32 };
+        self.panel.zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        self.panel.fit(side(r.right), side(r.bottom));
+        let picture = self.panel.size();
+        (picture, if whole { (picture.0 * zoom as i32, picture.1 * zoom as i32) } else { (r.right.max(1), r.bottom.max(1)) })
+    }
+
+    /// The menu px at a px of the window
+    fn spot(&mut self, x: i32, y: i32) -> (f32, f32) {
+        let (picture, shown) = self.view();
+        (x as f32 * picture.0 as f32 / shown.0 as f32, y as f32 * picture.1 as f32 / shown.1 as f32)
     }
 
     fn readout(&mut self) {
@@ -231,6 +264,22 @@ fn set_autostart(on: bool) -> io::Result<()> {
     if done.is_ok() { Ok(()) } else { Err(io::Error::from_raw_os_error(done.0 as i32)) }
 }
 
+/// Where the window was left, and whether maximized
+fn remembered() -> Option<(RECT, bool)> {
+    let text = std::fs::read_to_string(settings::path("window")).ok()?;
+    let n: Vec<i32> = text.split_whitespace().map_while(|n| n.parse().ok()).collect();
+    let [left, top, right, bottom, max] = n[..] else { return None };
+    Some((RECT { left, top, right, bottom }, max != 0))
+}
+
+/// How thick the border is by which Windows resizes a window
+fn border(h: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(h);
+        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
 /// The free part of a monitor, its scaling, and the biggest zoom at which the menu fits there.
 fn room(monitor: HMONITOR) -> (RECT, f32, f32) {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -244,22 +293,15 @@ fn room(monitor: HMONITOR) -> (RECT, f32, f32) {
     (work, dpi as f32 / 96.0, fits)
 }
 
-/// The size of the window at a zoom, in screen px
-fn size(zoom: f32) -> (i32, i32) {
-    ((W as f32 * zoom).round() as i32, (H as f32 * zoom).round() as i32)
-}
-
 fn open_menu(h: HWND) {
-    let fresh = unsafe { !IsWindowVisible(h).as_bool() };
-    // Restored first: a minimized window has no real position.
-    _ = unsafe { ShowWindow(h, if fresh { SW_HIDE } else { SW_RESTORE }) };
-    app(|a| {
-        a.zoom = a.place(fresh);
+    let show = app(|a| {
+        let show = a.place();
         a.panel.autostart = autostart() == Some(true);
         a.seen = (Instant::now(), SHARED.frames.load(Relaxed), cpu_time());
+        show
     });
     unsafe {
-        _ = ShowWindow(h, SW_SHOW);
+        _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { show.unwrap_or(SW_SHOW) });
         _ = SetForegroundWindow(h);
         SetTimer(h, READOUT, 1000, None);
     }
@@ -289,6 +331,7 @@ fn finish(h: HWND, act: Option<Act>) {
     match act {
         Some(Act::Close) => _ = unsafe { SendMessageW(h, WM_CLOSE, None, None) },
         Some(Act::Quit) => _ = unsafe { DestroyWindow(h) },
+        Some(Act::Minimize) => _ = unsafe { ShowWindow(h, SW_MINIMIZE) },
         _ => {}
     }
 }
@@ -329,8 +372,6 @@ fn tray_menu(h: HWND) {
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let (lx, ly) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
-    // Menu pixels, from window or screen pixels
-    let spot = |a: &App, x: i32, y: i32| (x as f32 / a.zoom, y as f32 / a.zoom);
     let inside = || {
         let mut p = POINT { x: lx, y: ly };
         _ = ScreenToClient(h, &mut p);
@@ -342,13 +383,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
             app(|a| {
-                let (w, h) = size(a.zoom);
+                let ((pw, ph), (w, h)) = a.view();
                 let picture = a.panel.draw();
                 // Windows repeats pixels well. Between whole multiples that would make some wider than others.
                 let (pixels, wide, high) = if a.zoom.fract() == 0.0 {
-                    (picture, W, H)
+                    (picture, pw, ph)
                 } else {
-                    art::resize(picture, w as usize, h as usize, &mut a.resized);
+                    art::resize(picture, (pw as usize, ph as usize), w as usize, h as usize, &mut a.resized);
                     (&a.resized[..], w, h)
                 };
                 // A negative height means the first row is the top one.
@@ -360,44 +401,73 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             _ = EndPaint(h, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        // The top edge works like a title bar, all but the close button.
+        // Windows takes a border off every side, to resize by. At the top it takes a title bar as well, which the menu draws itself.
+        WM_NCCALCSIZE if w.0 != 0 => {
+            let area = l.0 as *mut NCCALCSIZE_PARAMS;
+            let top = (*area).rgrc[0].top;
+            DefWindowProcW(h, msg, w, l);
+            // Maximized, the borders lie beyond the screen's edges.
+            (*area).rgrc[0].top = if IsZoomed(h).as_bool() { top + border(h) } else { top };
+        }
         WM_NCHITTEST => {
-            let (x, y) = inside();
-            let bar = app(|a| {
-                let (x, y) = spot(a, x, y);
-                a.panel.drags(x, y)
-            });
-            let bar = bar.unwrap_or(false);
-            return LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize);
-        }
-        WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => {
-            let mut at = POINT::default();
-            _ = GetCursorPos(&mut at);
-            _ = ScreenToClient(h, &mut at);
-            let grip = app(|a| {
-                let (w, high) = size(a.zoom);
-                panel::grip(at.x, at.y, w, high)
-            });
-            let Some(grip) = grip.flatten() else { return DefWindowProcW(h, msg, w, l) };
-            let shape = match grip {
-                (0, _) => IDC_SIZENS,
-                (_, false) => IDC_SIZEWE,
-                (1, true) => IDC_SIZENWSE,
-                _ => IDC_SIZENESW,
-            };
-            SetCursor(LoadCursorW(None, shape).unwrap_or_default());
-            return LRESULT(1);
-        }
-        WM_MOUSEMOVE => {
-            if app(App::pull) == Some(true) {
-                // Painted at once, or the growing window shows stale edges. Outside `app`, as painting needs it.
-                _ = UpdateWindow(h);
-                return LRESULT(0);
+            // The borders at the sides and the bottom are still Windows' own.
+            let hit = DefWindowProcW(h, msg, w, l);
+            if hit.0 != HTCLIENT as isize {
+                return hit;
             }
+            let ((x, y), edge) = (inside(), border(h));
+            if y < edge && !IsZoomed(h).as_bool() {
+                let mut r = RECT::default();
+                _ = GetClientRect(h, &mut r);
+                return LRESULT(if x < 2 * edge { HTTOPLEFT } else if x >= r.right - 2 * edge { HTTOPRIGHT } else { HTTOP } as isize);
+            }
+            let part = app(|a| {
+                let (x, y) = a.spot(x, y);
+                if a.panel.maximizes(x, y) { HTMAXBUTTON } else if a.panel.drags(x, y) { HTCAPTION } else { HTCLIENT }
+            });
+            return LRESULT(part.unwrap_or(HTCLIENT) as isize);
+        }
+        // Windows counts the maximize button as part of its frame, so that it can offer its layouts there.
+        WM_NCMOUSEMOVE => {
+            let (x, y) = inside();
+            if w.0 == HTMAXBUTTON as usize {
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: h, dwHoverTime: 0 };
+                _ = TrackMouseEvent(&mut track);
+            }
+            app(|a| {
+                let (x, y) = a.spot(x, y);
+                if a.panel.point(x, y) {
+                    a.publish();
+                }
+            });
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_NCMOUSELEAVE => {
+            app(|a| a.panel.leave());
+            _ = InvalidateRect(h, None, false);
+            return DefWindowProcW(h, msg, w, l);
+        }
+        // Left to itself, Windows would draw its own old button here.
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w.0 == HTMAXBUTTON as usize => {}
+        WM_NCLBUTTONUP if w.0 == HTMAXBUTTON as usize => _ = ShowWindow(h, if IsZoomed(h).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }),
+        WM_GETMINMAXINFO => {
+            if let Some(least) = app(|a| a.smallest()) {
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: least.0, y: least.1 };
+            }
+        }
+        WM_SIZE => {
+            _ = InvalidateRect(h, None, false);
+            // Painted at once, so that the menu keeps up with the edge being dragged. Not while the app is busy and could not.
+            if app(|_| ()).is_some() {
+                _ = UpdateWindow(h);
+            }
+        }
+        WM_EXITSIZEMOVE => _ = app(|a| a.remember()),
+        WM_MOUSEMOVE => {
             let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             _ = TrackMouseEvent(&mut track);
             app(|a| {
-                let (x, y) = spot(a, lx, ly);
+                let (x, y) = a.spot(lx, ly);
                 if a.panel.point(x, y) {
                     a.publish();
                 }
@@ -409,11 +479,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             SetCapture(h);
-            if app(|a| a.take_hold((lx, ly))) == Some(true) {
-                return LRESULT(0);
-            }
             let act = app(|a| {
-                let (x, y) = spot(a, lx, ly);
+                let (x, y) = a.spot(lx, ly);
                 a.panel.press(x, y)
             });
             finish(h, act.flatten());
@@ -422,16 +489,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_CAPTURECHANGED => {
             app(|a| {
                 a.panel.release();
-                a.drag = None;
                 if std::mem::take(&mut a.due) {
-                    a.zoom = a.place(false);
+                    a.place();
                 }
                 a.publish();
             });
         }
         WM_RBUTTONDOWN => {
             app(|a| {
-                let (x, y) = spot(a, lx, ly);
+                let (x, y) = a.spot(lx, ly);
                 a.panel.right_click(x, y);
                 a.publish();
             });
@@ -444,7 +510,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 let turns = a.wheel.trunc();
                 a.wheel -= turns;
                 if turns != 0.0 {
-                    let (x, y) = spot(a, x, y);
+                    let (x, y) = a.spot(x, y);
                     a.panel.wheel(x, y, turns);
                     a.publish();
                 }
@@ -488,9 +554,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             app(App::readout);
             _ = InvalidateRect(h, None, false);
         }
-        WM_DPICHANGED => _ = app(|a| a.zoom = a.place(false)),
+        // On a monitor with another scaling Windows says where the window belongs.
+        WM_DPICHANGED => {
+            app(|a| a.zoom = a.zoom_on(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)));
+            let r = *(l.0 as *const RECT);
+            _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         WM_CLOSE => {
             _ = KillTimer(h, READOUT);
+            app(|a| a.remember());
             _ = ShowWindow(h, SW_HIDE);
             app(|a| {
                 a.panel.rest();
@@ -517,11 +589,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             _ = if off { SHARED.away.fetch_or(2, Relaxed) } else { SHARED.away.fetch_and(!2, Relaxed) };
             return LRESULT(1);
         }
-        WM_ENDSESSION if w.0 != 0 => _ = app(App::save),
+        WM_ENDSESSION if w.0 != 0 => {
+            app(|a| {
+                a.save();
+                a.remember();
+            });
+        }
         WM_DESTROY => {
             app(|a| {
                 a.tray(NIM_DELETE);
                 a.save();
+                a.remember();
             });
             PostQuitMessage(0);
         }
@@ -559,7 +637,6 @@ fn main() -> Result<()> {
         let icon = |size| LoadImageW(me, PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(size), GetSystemMetrics(size), LR_DEFAULTCOLOR).map(|i| HICON(i.0)).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DROPSHADOW,
             lpfnWndProc: Some(proc),
             hInstance: me.into(),
             hIcon: icon(SM_CXICON),
@@ -569,10 +646,15 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, H, None, None, me, None)?;
-        let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1.0, resized: Vec::new(), drag: None, due: false, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
+        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_OVERLAPPEDWINDOW, 0, 0, W, H, None, None, me, None)?;
+        let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1.0, resized: Vec::new(), due: false, placed: false, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
         new.tray(NIM_ADD);
         APP.set(Some(new));
+        // A dark rim round the dark book
+        let dark = BOOL(1);
+        _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<BOOL>() as u32);
+        // Only now can the window say how its frame is to be.
+        _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         _ = RegisterPowerSettingNotification(HANDLE(h.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         if !quiet {

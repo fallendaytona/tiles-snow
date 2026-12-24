@@ -1,7 +1,7 @@
 # Snow Window
 
 Snow that falls over the Windows desktop and piles up on open windows and at the bottom of the screen.
-One small program, nothing to install: start `Snow Window.exe` and its menu opens. After that, the menu opens from the icon next to the clock. Drag its sides or bottom to resize it.
+One small program, nothing to install: start `Snow Window.exe` and its menu opens. After that, the menu opens from the icon next to the clock. It resizes, maximizes and snaps like any window.
 
 ## Build
 

@@ -5,12 +5,14 @@ use crate::sprites::{Rng, lerp};
 use std::array::from_fn;
 use windows::{Win32::Graphics::Gdi::*, core::w};
 
-/// Size of the menu in menu pixels
+/// The smallest size of the menu, in menu pixels
 pub const W: i32 = 900;
 pub const H: i32 = 600;
 
-/// The parchment page
-pub const PAGE: [i32; 4] = [208, 62, 668, 474];
+/// The parchment page of a menu of `w` x `h`: left, top, width, height
+pub fn page_box(w: i32, h: i32) -> [i32; 4] {
+    [208, 62, w - 232, h - 126]
+}
 
 pub const INK: u32 = 0x2C2038;
 pub const SEPIA: u32 = 0x7B6147;
@@ -173,15 +175,15 @@ fn shares(from: usize, to: usize) -> Vec<(usize, [u32; 3])> {
         .collect()
 }
 
-/// The menu at another size, `w` by `h` px. Each px is the average of the part of the picture that it stands for,
+/// A picture of `from` px at another size, `w` by `h` px. Each px is the average of the part of the picture that it stands for,
 /// so the menu's own pixels stay sharp and all alike at any size.
-pub fn resize(picture: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
-    let (across, down) = (shares(W as usize, w), shares(H as usize, h));
+pub fn resize(picture: &[u32], from: (usize, usize), w: usize, h: usize, out: &mut Vec<u32>) {
+    let (across, down) = (shares(from.0, w), shares(from.1, h));
     out.clear();
     out.reserve(w * h);
     for &(top, high) in &down {
         for &(left, wide) in &across {
-            let at = top * W as usize + left;
+            let at = top * from.0 + left;
             // Most px lie inside one px of the picture.
             if wide[0] == 256 && high[0] == 256 {
                 out.push(picture[at]);
@@ -190,7 +192,7 @@ pub fn resize(picture: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
             let mut sum = [32768u32; 3];
             for (y, &b) in high.iter().enumerate().filter(|s| *s.1 > 0) {
                 for (x, &a) in wide.iter().enumerate().filter(|s| *s.1 > 0) {
-                    let color = picture[at + y * W as usize + x];
+                    let color = picture[at + y * from.0 + x];
                     for (c, sum) in sum.iter_mut().enumerate() {
                         *sum += (color >> (8 * c) & 0xFF) * a * b;
                     }
@@ -202,18 +204,22 @@ pub fn resize(picture: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
 }
 
 #[derive(Clone)]
-pub struct Canvas(pub Vec<u32>);
+pub struct Canvas {
+    pub pixels: Vec<u32>,
+    pub w: i32,
+    pub h: i32,
+}
 
 impl Canvas {
     pub fn set(&mut self, x: i32, y: i32, c: u32) {
-        if x >= 0 && y >= 0 && x < W && y < H {
-            self.0[(y * W + x) as usize] = c;
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            self.pixels[(y * self.w + x) as usize] = c;
         }
     }
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: u32) {
-        for y in y.max(0)..(y + h).min(H) {
-            self.0[(y * W + x.max(0)) as usize..(y * W + (x + w).min(W).max(x.max(0))) as usize].fill(c);
+        for y in y.max(0)..(y + h).min(self.h) {
+            self.pixels[(y * self.w + x.max(0)) as usize..(y * self.w + (x + w).min(self.w).max(x.max(0))) as usize].fill(c);
         }
     }
 
@@ -324,11 +330,11 @@ impl Canvas {
 
     /// Moves the colors in a box towards `c`: by nothing at `k` = 0, all the way at 1. Both ends fade out over `soft` px.
     pub fn tint(&mut self, [x, y, w, h]: [i32; 4], c: u32, k: f32, soft: i32) {
-        for py in y.max(0)..(y + h).min(H) {
-            for px in x.max(0)..(x + w).min(W) {
+        for py in y.max(0)..(y + h).min(self.h) {
+            for px in x.max(0)..(x + w).min(self.w) {
                 let near = ((px - x + 1).min(x + w - px) as f32 / (soft + 1) as f32).min(1.0);
                 if weave(px, py) < near {
-                    let old = &mut self.0[(py * W + px) as usize];
+                    let old = &mut self.pixels[(py * self.w + px) as usize];
                     *old = [16, 8, 0].iter().fold(0, |sum, s| {
                         let (a, b) = ((*old >> s & 255) as f32, (c >> s & 255) as f32);
                         sum | ((a + (b - a) * k) as u32) << s
@@ -411,16 +417,20 @@ pub fn arrow(high: i32) -> Shape {
 }
 
 /// Everything that never changes: the cover, its fittings and the empty page.
-pub fn book(title: &Font) -> Canvas {
-    let mut c = Canvas(vec![0; (W * H) as usize]);
+/// Stars and specks are strewn over a field this big, of which a menu shows its own part: they stay where they are while it grows.
+const FIELD: [f32; 2] = [5120.0, 2880.0];
+
+pub fn book(title: &Font, w: i32, h: i32) -> Canvas {
+    let mut c = Canvas { pixels: vec![0; (w * h) as usize], w, h };
     let mut rng = Rng::new(11);
-    c.fade(0, 0, W, H, &NIGHT);
+    c.fade(0, 0, w, h, &NIGHT);
     // A clear winter night on the cover
-    for _ in 0..420 {
-        let (x, y, bright) = (rng.f() * W as f32, rng.f() * H as f32, rng.f());
+    let written = [[w / 2 - 330, 8, 660, 48], [40, 70, 160, 460], [w / 2 - 180, h - 52, 540, 36]];
+    for _ in 0..11_500 {
+        let (x, y, bright) = (rng.f() * FIELD[0], rng.f() * FIELD[1], rng.f());
         let (x, y) = (x as i32, y as i32);
         // None where something is written: there they look like specks of dust.
-        if [[120, 8, 700, 48], [40, 70, 160, 460], [270, 548, 540, 36]].iter().any(|[l, t, w, h]| x >= *l && x < l + w && y >= *t && y < t + h) {
+        if x >= w || y >= h || written.iter().any(|[l, t, w, h]| x >= *l && x < l + w && y >= *t && y < t + h) {
             continue;
         }
         c.set(x, y, if bright > 0.7 { 0x9FB4EA } else { 0x4C5796 });
@@ -435,49 +445,55 @@ pub fn book(title: &Font) -> Canvas {
     page(&mut c, &mut rng);
 
     // The golden rim, a hairline inside it, and fittings on the corners
-    c.fill(0, 0, W, 4, NIGHT[4]);
-    c.fill(0, H - 4, W, 4, NIGHT[4]);
-    c.fill(0, 0, 4, H, NIGHT[4]);
-    c.fill(W - 4, 0, 4, H, NIGHT[4]);
-    c.edge(4, 4, W - 8, H - 8, &GOLD);
-    c.edge(5, 5, W - 10, H - 10, &GOLD);
-    c.frame(10, 10, W - 20, H - 20, GOLD[3]);
+    c.fill(0, 0, w, 4, NIGHT[4]);
+    c.fill(0, h - 4, w, 4, NIGHT[4]);
+    c.fill(0, 0, 4, h, NIGHT[4]);
+    c.fill(w - 4, 0, 4, h, NIGHT[4]);
+    c.edge(4, 4, w - 8, h - 8, &GOLD);
+    c.edge(5, 5, w - 10, h - 10, &GOLD);
+    c.frame(10, 10, w - 20, h - 20, GOLD[3]);
     let corner = corner();
-    for (x, y, flip) in [(2, 2, [false, false]), (W - 2 - corner.w, 2, [true, false]), (2, H - 2 - corner.h, [false, true]), (W - 2 - corner.w, H - 2 - corner.h, [true, true])] {
+    for (x, y, flip) in [(2, 2, [false, false]), (w - 2 - corner.w, 2, [true, false]), (2, h - 2 - corner.h, [false, true]), (w - 2 - corner.w, h - 2 - corner.h, [true, true])] {
         c.metal(&corner, x, y, flip, &GOLD);
-        let (gx, gy) = (if flip[0] { W - 16 } else { 15 }, if flip[1] { H - 16 } else { 15 });
+        let (gx, gy) = (if flip[0] { w - 16 } else { 15 }, if flip[1] { h - 16 } else { 15 });
         c.gem(gx, gy, 11, 11, &ICE);
     }
 
     let half = title.wide("Snow Window") / 2;
-    c.gilt(title, W / 2 - half, 43, "Snow Window", 22);
+    c.gilt(title, w / 2 - half, 43, "Snow Window", 22);
     let swirl = flourish();
-    c.metal(&swirl, W / 2 + half + 12, 16, [false, false], &GOLD);
-    c.metal(&swirl, W / 2 - half - 12 - swirl.w, 16, [true, false], &GOLD);
+    c.metal(&swirl, w / 2 + half + 12, 16, [false, false], &GOLD);
+    c.metal(&swirl, w / 2 - half - 12 - swirl.w, 16, [true, false], &GOLD);
     c
 }
 
 fn page(c: &mut Canvas, rng: &mut Rng) {
-    let [x, y, w, h] = PAGE;
+    let [x, y, w, h] = page_box(c.w, c.h);
     // Its shadow on the cover, and the edges of the pages below it
     c.fill(x + 4, y + 5, w + 3, h + 3, NIGHT[4]);
     for (n, tone) in [(4, PAPER[4]), (3, PAPER[3]), (2, PAPER[4]), (1, PAPER[2])] {
         c.fill(x + n, y + n, w, h, tone);
     }
+    // The waves are worked out once for each column, row and slant, not for each px: a resized window needs a new page at once.
+    let across: Vec<(f32, (f32, f32))> = (0..w).map(|i| (4.0 * (i as f32 * 0.021 + 1.0).sin(), (i as f32 * 0.013).sin_cos())).collect();
+    let slant: Vec<f32> = (0..w + h).map(|n| 3.0 * (n as f32 * 0.05).sin()).collect();
     for k in 0..h {
+        let down = 4.0 * (k as f32 * 0.027).sin();
+        let (shift, turn) = (2.0 * (k as f32 * 0.009).sin()).sin_cos();
         for i in 0..w {
             // Old paper is darker towards its edges, and not evenly.
-            let (fx, fy) = (i as f32, k as f32);
-            let wave = 4.0 * (fx * 0.021 + 1.0).sin() + 4.0 * (fy * 0.027).sin() + 3.0 * ((fx + fy) * 0.05).sin();
-            let near = (i.min(w - 1 - i)).min(k.min(h - 1 - k)) as f32 + wave;
-            let t = (1.0 - near / 30.0).clamp(0.0, 1.0).powf(1.6) * 0.72;
-            let cloud = 0.10 + 0.08 * (fx * 0.013 + 2.0 * (fy * 0.009).sin()).sin();
+            let (wave, (sin, cos)) = across[i as usize];
+            let near = (i.min(w - 1 - i)).min(k.min(h - 1 - k)) as f32 + wave + down + slant[(i + k) as usize];
+            let t = if near < 30.0 { (1.0 - near / 30.0).min(1.0).powf(1.6) * 0.72 } else { 0.0 };
+            let cloud = 0.10 + 0.08 * (sin * turn + cos * shift);
             c.set(x + i, y + k, blend(&PAPER, t.max(cloud), x + i, y + k));
         }
     }
-    for _ in 0..130 {
-        let (i, k) = ((rng.f() * w as f32) as i32, (rng.f() * h as f32) as i32);
-        c.fill(x + i, y + k, (rng.f() * 4.0) as i32 + 1, 1, PAPER[2]);
+    for _ in 0..6000 {
+        let (i, k, long) = ((rng.f() * FIELD[0]) as i32, (rng.f() * FIELD[1]) as i32, (rng.f() * 4.0) as i32 + 1);
+        if i < w - 4 && k < h {
+            c.fill(x + i, y + k, long, 1, PAPER[2]);
+        }
     }
     // A thin rule all round, with cut corners
     let (l, t, r, b) = (x + 8, y + 8, x + w - 9, y + h - 9);
@@ -694,15 +710,15 @@ mod tests {
         // Every px of the picture tells its own place.
         let picture: Vec<u32> = (0..w * h).map(|i| i as u32).collect();
         let mut out = vec![];
-        resize(&picture, w * 2, h * 2, &mut out);
+        resize(&picture, (w, h), w * 2, h * 2, &mut out);
         assert!((0..out.len()).all(|i| out[i] == picture[i / (w * 2) / 2 * w + i % (w * 2) / 2]), "twice the size must repeat each px");
         // Black and white stripes, one px wide: whatever the size, half of it stays white and grays appear only between.
         let stripes: Vec<u32> = (0..w * h).map(|i| if i % 2 == 0 { 0xFFFFFF } else { 0 }).collect();
         for (to_w, to_h) in [(540, 360), (901, 601), (1350, 900), (2560, 1707)] {
-            resize(&stripes, to_w, to_h, &mut out);
+            resize(&stripes, (w, h), to_w, to_h, &mut out);
             let light = out.iter().map(|c| (c & 0xFF) as f64 / 255.0).sum::<f64>() / out.len() as f64;
             assert!(out.len() == to_w * to_h && (light - 0.5).abs() < 0.01, "{light} at {to_w}");
-            resize(&vec![0x3E2614; w * h], to_w, to_h, &mut out);
+            resize(&vec![0x3E2614; w * h], (w, h), to_w, to_h, &mut out);
             assert!(out.iter().all(|&c| c == 0x3E2614), "a plain color changed at {to_w}");
         }
     }
