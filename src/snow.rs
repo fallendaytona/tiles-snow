@@ -1507,6 +1507,31 @@ mod tests {
         }
     }
 
+    /// Asked for by the user: snow that the cursor pushes off a window must not stand at its end as if against a wall.
+    #[test]
+    fn snow_pushed_to_the_end_of_a_window_goes_over_it() {
+        for pixels in [0.0, 1.0] {
+            // Where the cursor goes, from the middle, and the pile's last column on that side
+            for (to, end) in [(670.0, 391.0), (330.0, 0.0)] {
+                let cfg = Settings { pixels, amount: 2000.0, speed: 300.0, build: 400.0, front: 0.0, behind: 0.0, ..quiet() };
+                let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
+                run(&mut w, &cfg, &mut wins, 40.0);
+                w.screens[0].flakes.clear();
+                let calm = Settings { snowing: 0.0, ..cfg };
+                let (below, mut wall) = (w.screens[0].ground.volume(), 0.0f32);
+                for k in 0..45 {
+                    let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * 1.5).min(1.0), 290.0];
+                    w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
+                    wall = wall.max(w.piles[0].pile.at(end));
+                }
+                run(&mut w, &calm, &mut wins, 5.0);
+                let fell = w.screens[0].ground.volume() - below;
+                assert!(wall < 4.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
+                assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
+            }
+        }
+    }
+
     #[test]
     fn a_closed_windows_snow_ends_up_below() {
         for pixels in [0.0, 1.0] {

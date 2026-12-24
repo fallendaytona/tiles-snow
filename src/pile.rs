@@ -123,6 +123,8 @@ pub struct Pile {
     slope: f32,
     /// Seconds for which snow still goes over the ends after something pushed it
     stir: f32,
+    /// Seconds for which the ends are still cliffs after the cursor pushed the snow
+    swept: f32,
     /// Something may still change by itself
     live: bool,
     /// The columns that may have snow sliding over them
@@ -135,7 +137,7 @@ pub struct Pile {
 impl Pile {
     pub fn new(width: f32, cell: f32, open: bool, seed: f32) -> Pile {
         let n = (width / cell).ceil().max(1.0) as usize;
-        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, slope: 1.0, stir: 0.0, live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
+        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, slope: 1.0, stir: 0.0, swept: 0.0, live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
     }
 
     pub fn len(&self) -> usize {
@@ -334,7 +336,7 @@ impl Pile {
             c.push += (speed * c.flow - c.push) * carried;
             thrown += c.take(c.flow * fly / (1.0 + side.powi(4)))[0] * self.cell;
             self.note(i);
-            self.stir = STIR;
+            (self.stir, self.swept) = (STIR, STIR);
         }
         thrown
     }
@@ -355,18 +357,41 @@ impl Pile {
     /// Returns what went over the left and the right end.
     pub fn step(&mut self, dt: f32, slope: f32, scale: f32) -> [Spill; 2] {
         let mut off = [[0.0; 2]; 2];
-        (self.slope, self.stir) = (slope, self.stir - dt);
+        (self.slope, self.stir, self.swept) = (slope, self.stir - dt, self.swept - dt);
+        // The steepest that snow on the move may stand, in px from column to column
+        let steep = (slope * 1.35).min(2.5) * self.cell;
         if self.live {
             self.live = self.topple(dt, slope * self.cell, scale, &mut off);
             self.live |= self.round(dt, scale);
             if self.sliding() {
                 self.slide(dt, slope, scale, &mut off);
-                self.shave((slope * 1.35).min(2.5) * self.cell, scale);
+                self.shave(steep, scale);
                 self.dome(dt, scale);
                 self.live = true;
             }
         }
+        if self.open && self.swept > 0.0 {
+            self.brink(steep, scale, &mut off);
+        }
         off
+    }
+
+    /// Snow that the cursor drives to the end of a window goes over it instead of standing there as if against a wall:
+    /// from either edge inwards it rises no more than `steep` px from column to column.
+    fn brink(&mut self, steep: f32, scale: f32, off: &mut [Spill; 2]) {
+        let (n, cell) = (self.len(), self.cell);
+        for (end, out) in [-1.0, 1.0].into_iter().enumerate() {
+            for k in 0..n.div_ceil(2) {
+                let i = if end == 0 { k } else { n - 1 - k };
+                let over = self.cols[i].top() - steep * (k as f32 + 0.5);
+                if over > 0.0 {
+                    let [got, speed] = self.cols[i].take(over);
+                    off[end][0] += got * cell;
+                    off[end][1] += got * cell * out * speed.abs().max(KICK * scale);
+                    self.live = true;
+                }
+            }
+        }
     }
 
     /// Where it is too steep the upper column lets go, and where it is deep it sags. Returns whether there is more to do.
