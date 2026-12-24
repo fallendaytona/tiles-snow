@@ -80,6 +80,8 @@ function Shown($h) { [N]::IsWindowVisible($h) }
 function Snow($x, $y, $w, $t) { [N]::Snow((Overlay), $x, $y, $w, $t) }
 function Value($name) { if ((Get-Content $ini -Raw -ErrorAction SilentlyContinue) -match "(?m)^$name = (\S+)") { $Matches[1] } }
 function Autostart { (Get-ItemProperty $run).'Snow Window' }
+function Note { (Get-ItemProperty $allowed -ErrorAction SilentlyContinue).'Snow Window' }     # what Task Manager remembers about that entry
+function Hears { $p.Refresh(); [bool]($p.Modules | Where-Object ModuleName -eq 'MMDevAPI.dll') }     # has the app loaded what it takes to look for music?
 # Processor time the app has used so far, in ms. Counts cycles: Windows' usual clock misses work that takes less than 16 ms.
 function Work { $c = [uint64]0; [void][N]::QueryProcessCycleTime($p.Handle, [ref]$c); $c / $perMs }
 function Memory { $p.Refresh(); $p.WorkingSet64 / 1MB }
@@ -117,7 +119,8 @@ function New-Win($x, $y, $w, $h, $style = 'Sizable') {
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $floor = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Bottom
 $perMs = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').'~MHz' * 1000
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$autostart = Autostart; $appdata = $env:APPDATA
+$allowed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$autostart = Autostart; $note = Note; $appdata = $env:APPDATA
 $env:APPDATA = Join-Path $env:TEMP 'snow-window-desktop-test'
 $dir = Join-Path $env:APPDATA 'Snow Window'; $ini = Join-Path $dir 'settings.ini'; $slot = Join-Path $dir 'slot1.ini'
 try {
@@ -143,7 +146,16 @@ try {
     }
 
     if ($Parts -match 'menu') {
+        Check 'the program file names no folder of the PC it was built on' ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe)) -notmatch '[A-Za-z]:\\\w')
+        Settings 'pixels = 1; amount = 900'                           # falls straight, so music cannot move it
+        Start-App; Wait-For 1.5; $deaf = -not (Hears)
+        Tab '8-Bit'; Click 427 182
+        Check 'the app looks for music only while music can move the snow' ($deaf -and (Until { Hears }))
+        Stop-App
+
         Settings 'monitors = 1; amount = 900; capture = 1'
+        Set-ItemProperty $run 'Snow Window' '"C:\old place\Snow Window.exe" --quiet'
+        Set-ItemProperty $allowed 'Snow Window' ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))     # switched off in Task Manager
         Start-App ''
         Check 'the menu opens on a normal start' (Until { Shown (Menu) })
         Check 'the icon is next to the clock' ([N]::HasIcon((Menu)))
@@ -176,13 +188,16 @@ try {
         $two = [Diagnostics.Process]::Start($Exe)
         Check 'a second start only opens the menu again' ($two.WaitForExit(3000) -and (Until { Shown (Menu) }))
         Tab 'System'
+        $kept = (Autostart) -eq "`"$Exe`" --quiet" -and (Note)[0] -eq 3; Click 427 152
+        Check 'autostart switched off in Task Manager stays off, and shows as off: one click switches it on' ($kept -and (Autostart) -and -not (Note))
         $seen = 1..2 | ForEach-Object { Click 427 152; "$(Autostart)" }     # once on, once off, whatever it was before
         Check 'autostart can be switched on and off' (($seen | Sort-Object) -join '|' -eq "|`"$Exe`" --quiet")
 
-        $was = Value 'pixels'
-        Check 'icon menu: 8-bit mode' ((Pick 2) -and (Until { (Value 'pixels') -ne $was }))
-        Check 'icon menu: Show snow, off' ((Pick 3) -and (Until { -not (Shown (Overlay)) }))
-        Check 'icon menu: Show snow, on' ((Pick 3) -and (Until { Shown (Overlay) }))
+        foreach ($kind in (4, 2, '24-bit'), (3, 1, '8-bit'), (4, 2, '24-bit again'), (2, 0, 'smooth')) {
+            Check "icon menu: $($kind[2]) snow" ((Pick $kind[0]) -and (Until { (Value 'pixels') -eq $kind[1] }))
+        }
+        Check 'icon menu: Show snow, off' ((Pick 5) -and (Until { -not (Shown (Overlay)) }))
+        Check 'icon menu: Show snow, on' ((Pick 5) -and (Until { Shown (Overlay) }))
         Post 0x2B1 7
         Check 'no snow while Windows is locked' (Until { -not (Shown (Overlay)) })
         Post 0x2B1 8
@@ -190,7 +205,7 @@ try {
         $lost = [N]::DropIcon((Menu)) -and -not [N]::HasIcon((Menu)); Post ([N]::RegisterWindowMessage('TaskbarCreated'))
         Check 'the icon comes back after Explorer restarted' ($lost -and (Until { [N]::HasIcon((Menu)) }))
         $h = Menu
-        Check 'icon menu: Quit' ((Pick 5) -and $p.WaitForExit(3000) -and $p.ExitCode -eq 0 -and -not [N]::HasIcon($h))
+        Check 'icon menu: Quit' ((Pick 7) -and $p.WaitForExit(3000) -and $p.ExitCode -eq 0 -and -not [N]::HasIcon($h))
     }
 
     if ($Parts -match 'snow') {
@@ -245,5 +260,6 @@ try {
     if ($p -and -not $p.HasExited) { $p.Kill() }
     $env:APPDATA = $appdata
     if ($autostart) { Set-ItemProperty $run 'Snow Window' $autostart } else { Remove-ItemProperty $run 'Snow Window' -ErrorAction SilentlyContinue }
+    if ($note) { Set-ItemProperty $allowed 'Snow Window' $note } else { Remove-ItemProperty $allowed 'Snow Window' -ErrorAction SilentlyContinue }
 }
 exit [int]($bad -gt 0)

@@ -54,6 +54,8 @@ pub struct Overlay {
     view: ID3D11RenderTargetView,
     flakes: Stream,
     count: u32,
+    /// Refreshes for which the last picture still has to stay
+    rest: u32,
     _target: IDCompositionTarget,
 }
 
@@ -181,7 +183,7 @@ impl Gfx {
             let (swap, view, target) = made.inspect_err(|_| _ = DestroyWindow(hwnd))?;
             // Tells the taskbar this is not a full-screen app it has to get out of the way for.
             _ = SetPropW(hwnd, w!("NonRudeHWND"), HANDLE(1 as _));
-            Ok(Overlay { hwnd, area, ready: swap.GetFrameLatencyWaitableObject(), swap, view, flakes: Stream::default(), count: 0, _target: target })
+            Ok(Overlay { hwnd, area, ready: swap.GetFrameLatencyWaitableObject(), swap, view, flakes: Stream::default(), count: 0, rest: 0, _target: target })
         }
     }
 
@@ -266,9 +268,27 @@ impl Gfx {
         Ok(())
     }
 
-    pub fn draw(&self, o: &Overlay, frame: &Frame, piles: u32, wait: u32) -> Result<()> {
+    /// Shows a new picture for `wait` refreshes of the monitor.
+    pub fn draw(&self, o: &mut Overlay, frame: &Frame, piles: u32, wait: u32) -> Result<()> {
         self.render(&o.view, o.area, &o.flakes, o.count, frame, piles)?;
-        unsafe { o.swap.Present(wait, DXGI_PRESENT(0)).ok() }
+        o.rest = wait;
+        self.present(o, DXGI_PRESENT(0))
+    }
+
+    /// Lets the last picture stay if its time is not over yet. Returns whether it was so.
+    pub fn hold(&self, o: &mut Overlay) -> Result<bool> {
+        let stays = o.rest > 0;
+        if stays {
+            self.present(o, DXGI_PRESENT_DO_NOT_SEQUENCE)?;
+        }
+        Ok(stays)
+    }
+
+    fn present(&self, o: &mut Overlay, how: DXGI_PRESENT) -> Result<()> {
+        // Windows takes no more than four refreshes at a time.
+        let part = o.rest.min(4);
+        o.rest -= part;
+        unsafe { o.swap.Present(part, how).ok() }
     }
 
     fn render(&self, view: &ID3D11RenderTargetView, area: Rect, flakes: &Stream, count: u32, frame: &Frame, piles: u32) -> Result<()> {

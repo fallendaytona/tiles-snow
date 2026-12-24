@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    UI::WindowsAndMessaging::*,
+    UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 use windows::core::PCWSTR;
 
@@ -50,6 +50,14 @@ pub fn monitors() -> Vec<Monitor> {
     let mut all: Vec<Monitor> = vec![];
     unsafe { _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut all as isize)) };
     all
+}
+
+/// The scaling chosen in Windows for the main monitor: 1.5 stands for 150%.
+pub fn scale() -> f32 {
+    let (mut dpi, mut _y) = (96, 96);
+    // The main monitor always holds the point 0, 0.
+    unsafe { _ = GetDpiForMonitor(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut dpi, &mut _y) };
+    dpi as f32 / 96.0
 }
 
 /// Closed, minimized or hidden, as opposed to being on another virtual desktop.

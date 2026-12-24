@@ -482,7 +482,7 @@ pub struct Screen {
 
 pub struct World {
     pub screens: Vec<Screen>,
-    /// Monitors that are gone. One that was only switched off gets its snow back.
+    /// Monitors that are gone, or had another display scaling. One that was only switched off gets its snow back.
     away: Vec<Screen>,
     pub piles: Vec<WinPile>,
     air: Air,
@@ -535,22 +535,43 @@ impl World {
         &self.air.sprites
     }
 
+    /// The display scaling that all sizes and speeds were worked out for
+    pub fn scale(&self) -> f32 {
+        self.air.scale
+    }
+
+    /// Is there snow in the air that the beat of the music can move?
+    pub fn dances(&self, cfg: &Settings) -> bool {
+        let moves = on(cfg.music) && cfg.music_power > 0.0 && (cfg.music_move > 1.5 || !straight(cfg));
+        moves && self.screens.iter().any(|s| !s.hidden && !s.flakes.is_empty())
+    }
+
     /// Size on screen of one pixel of pixel snow.
     pub fn pixel(&self, cfg: &Settings) -> f32 {
         pixel(cfg, self.air.scale)
+    }
+
+    /// Takes over another display scaling. `set_screens` has to come next.
+    pub fn rescale(&mut self, cfg: &Settings, scale: f32) {
+        self.air.scale = scale;
+        self.air.bits.clear();
+        self.air.slabs.clear();
+        self.piles.clear();
+        self.apply(cfg, 0, false);
     }
 
     /// Replaces the list of monitors. Each is its area and the y its bottom pile rests on.
     pub fn set_screens(&mut self, areas: &[(Rect, f32)]) {
         let mut old = take(&mut self.screens);
         old.append(&mut self.away);
+        let cell = CELL * self.air.scale;
         for &(rect, floor) in areas {
             // A monitor that did not change keeps its snow.
-            if let Some(i) = old.iter().position(|s| s.rect == rect) {
+            if let Some(i) = old.iter().position(|s| s.rect == rect && s.ground.cell == cell) {
                 self.screens.push(Screen { floor, ..old.swap_remove(i) });
                 continue;
             }
-            let ground = Pile::new(rect.width(), CELL * self.air.scale, false, self.air.rng.f());
+            let ground = Pile::new(rect.width(), cell, false, self.air.rng.f());
             self.screens.push(Screen { rect, floor, ground, wins: vec![], covered: false, hidden: false, flakes: vec![] });
         }
         self.away = old;
@@ -1315,6 +1336,53 @@ mod tests {
         w.clear_piles();
         w.set_screens(&[(SCREEN, 760.0), (second, 710.0)]);
         assert!(w.screens.iter().all(|s| s.ground.volume() == 0.0), "cleared snow came back");
+    }
+
+    #[test]
+    fn another_display_scaling_resizes_the_snow_and_its_piles_wait_for_the_old_one() {
+        let cfg = Settings { amount: 1500.0, speed: 300.0, ..quiet() };
+        let mut wins = [win(1, 300.0, 300.0, 700.0, 600.0)];
+        let mut go = |w: &mut World, scale: f32, area: Rect| {
+            w.rescale(&cfg, scale);
+            w.set_screens(&[(area, area.b - 40.0)]);
+            let kept = w.screens[0].ground.volume();
+            run(w, &cfg, &mut wins, 20.0);
+            assert_eq!((w.screens[0].ground.cell, w.piles[0].pile.cell), (CELL * scale, CELL * scale));
+            assert!(w.piles[0].pile.volume() > 500.0, "no snow on the window at {scale}");
+            let flakes = &w.screens[0].flakes;
+            (kept, w.screens[0].ground.volume(), flakes.iter().map(|f| f.half[0]).sum::<f32>() / flakes.len() as f32)
+        };
+        let mut w = World::new(&cfg, 7, 1.0);
+        let (_, snow, big) = go(&mut w, 1.5, SCREEN);
+        // The monitor is switched off, and Windows makes do with a small one that is not scaled.
+        let (_, _, small) = go(&mut w, 1.0, Rect { r: 1024.0, b: 768.0, ..SCREEN });
+        assert!((big / small / 1.5 - 1.0).abs() < 0.1, "flakes are {big} px at 150% and {small} px at 100%");
+        // Every change in the menu sizes all flakes again, also those that are waiting.
+        w.apply(&cfg, 0, false);
+        let (kept, _, size) = go(&mut w, 1.5, SCREEN);
+        assert!(snow > 500.0 && kept == snow, "of {snow} px of snow {kept} came back");
+        assert!((size / big - 1.0).abs() < 0.1, "flakes of {big} px became {size}");
+        let (kept, ..) = go(&mut w, 1.0, SCREEN);
+        assert_eq!(kept, 0.0, "a pile made for 150% shows up at 100%");
+    }
+
+    #[test]
+    fn music_is_listened_to_exactly_while_it_can_move_snow() {
+        for n in 0..48 {
+            let bit = |k: u32| (n >> k & 1) as f32;
+            let cfg = Settings { pixels: bit(0), straight: bit(1), snowing: bit(2), music_power: 100.0 * bit(3), music_move: (n / 16) as f32, ..quiet() };
+            let after = |level: f32| {
+                let mut w = world(&cfg);
+                (0..30).for_each(|k| w.whole(&cfg, &mut [], &|_| true, &|_| [-500.0; 2], Music { level, beat: level > 0.0 && k % 15 == 0 }));
+                w
+            };
+            let (mut loud, silent) = (after(1.0), after(0.0));
+            let places = |w: &World| w.screens[0].flakes.iter().map(|f| f.pos).collect::<Vec<_>>();
+            assert_eq!(loud.dances(&cfg), places(&loud) != places(&silent), "{cfg:?}");
+            assert!(!loud.dances(&Settings { music: 0.0, ..cfg.clone() }));
+            loud.screens[0].hidden = true;
+            assert!(!loud.dances(&cfg));
+        }
     }
 
     #[test]

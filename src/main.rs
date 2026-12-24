@@ -19,6 +19,7 @@ use panel::{Act, Key, Panel};
 use settings::Settings;
 use stage::SHARED;
 use std::cell::RefCell;
+use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Instant, SystemTime};
 use windows::Win32::{
@@ -27,7 +28,7 @@ use windows::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Power::*, ProcessStatus::*, Registry::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-use windows::core::{Error, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("SnowWindowMenu");
 /// Sent by a second copy of the app, which then leaves
@@ -88,7 +89,7 @@ impl App {
         }
         match self.panel.cfg.save("settings") {
             Ok(()) => self.saved = self.panel.cfg.clone(),
-            Err(e) => self.panel.say(format!("Could not save your settings: {e}")),
+            Err(e) => self.panel.fail("Could not save your settings", e),
         }
     }
 
@@ -169,21 +170,31 @@ fn cpu_time() -> u64 {
 }
 
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+/// Where Task Manager notes which of these entries the user allows
+const ALLOWED: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const NAME: PCWSTR = w!("Snow Window");
 
-fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
+/// None without an entry, otherwise whether it is allowed to do its work.
+fn autostart() -> Option<bool> {
+    let (mut note, mut size) = ([0u8; 64], 64);
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_err() {
+            return None;
+        }
+        _ = RegGetValueW(HKEY_CURRENT_USER, ALLOWED, NAME, RRF_RT_REG_BINARY, None, Some(note.as_mut_ptr().cast()), Some(&mut size));
+    }
+    // Without a note it is allowed. An odd number at the start of the note means it is not.
+    Some(note[0] & 1 == 0)
 }
 
-fn set_autostart(on: bool) -> Result<()> {
-    unsafe {
-        if !on {
-            return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME).ok();
-        }
-        let exe = std::env::current_exe().map_err(|_| Error::from_win32())?;
-        let line: Vec<u16> = format!("\"{}\" --quiet\0", exe.display()).encode_utf16().collect();
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), size_of_val(&line[..]) as u32).ok()
-    }
+fn set_autostart(on: bool) -> io::Result<()> {
+    let done = if on {
+        let line: Vec<u16> = format!("\"{}\" --quiet\0", std::env::current_exe()?.display()).encode_utf16().collect();
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), size_of_val(&line[..]) as u32) }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) }
+    };
+    if done.is_ok() { Ok(()) } else { Err(io::Error::from_raw_os_error(done.0 as i32)) }
 }
 
 fn open_menu(h: HWND) {
@@ -192,7 +203,7 @@ fn open_menu(h: HWND) {
     _ = unsafe { ShowWindow(h, if fresh { SW_HIDE } else { SW_RESTORE }) };
     app(|a| {
         a.zoom = a.place(fresh);
-        a.panel.autostart = autostart();
+        a.panel.autostart = autostart() == Some(true);
         a.seen = (Instant::now(), SHARED.frames.load(Relaxed), cpu_time());
     });
     unsafe {
@@ -212,10 +223,12 @@ fn finish(h: HWND, act: Option<Act>) {
             }
             Some(Act::Clear) => SHARED.clear.store(true, Relaxed),
             Some(Act::Autostart(on)) => {
+                // What is chosen here replaces what was chosen in Task Manager.
+                _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, ALLOWED, NAME) };
                 if let Err(e) = set_autostart(on) {
-                    a.panel.say(format!("Windows did not allow that: {}", e.message()));
+                    a.panel.fail("Windows did not allow that", e);
                 }
-                a.panel.autostart = autostart();
+                a.panel.autostart = autostart() == Some(true);
             }
             _ => {}
         }
@@ -230,13 +243,17 @@ fn finish(h: HWND, act: Option<Act>) {
 
 /// The menu that opens from the icon next to the clock.
 fn tray_menu(h: HWND) {
-    let Some((eight, shown)) = app(|a| (a.panel.cfg.pixels == 1.0, a.panel.shown)) else { return };
-    let tick = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+    let Some((pixels, shown)) = app(|a| (a.panel.cfg.pixels as u32, a.panel.shown)) else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         _ = AppendMenuW(menu, MF_STRING, 1, w!("Customize..."));
-        _ = AppendMenuW(menu, tick(eight), 2, w!("8-bit mode"));
-        _ = AppendMenuW(menu, tick(shown), 3, w!("Show snow"));
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        for (i, name) in [w!("Smooth snow"), w!("8-bit snow"), w!("24-bit snow")].into_iter().enumerate() {
+            _ = AppendMenuW(menu, MF_STRING, 10 + i, name);
+        }
+        _ = CheckMenuRadioItem(menu, 10, 12, 10 + pixels, MF_BYCOMMAND.0);
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        _ = AppendMenuW(menu, if shown { MF_CHECKED } else { MF_STRING }, 3, w!("Show snow"));
         _ = AppendMenuW(menu, MF_STRING, 4, w!("Clear piles"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         _ = AppendMenuW(menu, MF_STRING, 5, w!("Quit"));
@@ -250,8 +267,8 @@ fn tray_menu(h: HWND) {
         _ = DestroyMenu(menu);
         match pick {
             1 => open_menu(h),
-            2 => _ = app(|a| a.panel.cfg.pixels = !eight as u8 as f32),
             3 => _ = app(|a| a.panel.shown = !shown),
+            10..=12 => _ = app(|a| a.panel.cfg.pixels = (pick - 10) as f32),
             _ => {}
         }
         finish(h, match pick { 4 => Some(Act::Clear), 5 => Some(Act::Quit), _ => None });
@@ -437,7 +454,7 @@ fn main() -> Result<()> {
         *SHARED.cfg.lock().unwrap() = cfg.clone();
         // New random clumps every time
         SHARED.seed.store(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u32), Relaxed);
-        if autostart() {
+        if autostart().is_some() {
             // The app may have been moved since.
             _ = set_autostart(true);
         }

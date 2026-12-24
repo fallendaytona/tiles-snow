@@ -9,7 +9,7 @@ use crate::sprites::{rgb, snap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::HiDpi::GetDpiForSystem, UI::WindowsAndMessaging::*};
+use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
 use windows::core::{PCWSTR, Result, w};
 
 /// What the menu and the snow thread tell each other.
@@ -51,8 +51,7 @@ pub fn run() {
         RegisterClassW(&class);
     }
     let cfg = SHARED.cfg.lock().unwrap().clone();
-    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
-    let mut world = World::new(&cfg, SHARED.seed.load(Relaxed) as u64, scale);
+    let mut world = World::new(&cfg, SHARED.seed.load(Relaxed) as u64, desktop::scale());
     while !SHARED.quit.load(Relaxed) {
         // A driver update or reset throws away everything on the graphics card. Wait a moment, then build it again.
         if show(&mut world, cfg.clone()).is_err() {
@@ -113,6 +112,10 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             world.clear_piles();
         }
         if SHARED.layout.swap(false, Relaxed) {
+            let scale = desktop::scale();
+            if scale != world.scale() {
+                world.rescale(&cfg, scale);
+            }
             monitors = desktop::monitors();
             monitors.retain(|m| m.main || !on(cfg.monitors));
             let floor = |m: &Monitor| if on(cfg.floor) { m.area.b } else { m.work.b };
@@ -146,6 +149,9 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         }
         if stale || scanned.is_none_or(|t| now - t > Duration::from_millis(250)) {
             scanned = Some(now);
+            if desktop::scale() != world.scale() {
+                SHARED.layout.store(true, Relaxed);
+            }
             desk.scan();
             world.attach(&mut desk.wins);
             for ((m, s), o) in monitors.iter().zip(&mut world.screens).zip(&overlays) {
@@ -165,7 +171,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         }
 
         let seen = world.screens.iter().any(|s| !s.hidden);
-        if !seen || !on(cfg.music) {
+        if !world.dances(&cfg) {
             ears = None;
         } else if ears.is_none() {
             ears = Ears::new().ok();
@@ -174,7 +180,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         let ready: Vec<HANDLE> = wanted.iter().map(|&i| overlays[i].ready).collect();
         let next = if played < steps { played as f32 / steps as f32 * TICK } else { TICK };
         let ms = if !seen { 250 } else { ((next - last.elapsed().as_secs_f32()).max(0.0) * 1000.0) as u32 + 1 };
-        let woke = unsafe { MsgWaitForMultipleObjectsEx(Some(&ready), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        // Windows takes 63 at most. The limit also spares the program a panic message that names a folder of the PC it was built on.
+        let woke = unsafe { MsgWaitForMultipleObjectsEx(Some(&ready[..ready.len().min(63)]), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if woke == WAIT_FAILED {
             // Never expected, but without this the loop would run at full speed.
             return Err(windows::core::Error::from_win32());
@@ -220,6 +227,9 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             }
         }
         let Some(&i) = wanted.get((woke.0 - WAIT_OBJECT_0.0) as usize) else { continue };
+        if gfx.hold(&mut overlays[i])? {
+            continue;
+        }
 
         if std::mem::take(&mut fresh[i]) {
             world.flakes(&cfg, i, &mut flakes);
@@ -231,12 +241,17 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         let glide = [since.min(1.0), (since * steps as f32 - (played as f32 - 1.0)).clamp(0.0, 1.0)];
         let piles = compose(world, &desk, &cfg, i, glide, &mut frame);
         // Piles stick closest to a window being dragged when every refresh is used.
-        let rate = [60.0, 120.0, f32::MAX][cfg.fps as usize];
-        let wait = if now - dragged < Duration::from_millis(150) { 1.0 } else { (monitors[i].hz / rate).round().clamp(1.0, 4.0) };
-        gfx.draw(&overlays[i], &frame, piles, wait as u32)?;
+        let wait = if now - dragged < Duration::from_millis(150) { 1 } else { refreshes(monitors[i].hz, &cfg) };
+        gfx.draw(&mut overlays[i], &frame, piles, wait)?;
         due[i] = world.busy(i);
         SHARED.frames.fetch_add(1, Relaxed);
     }
+}
+
+/// For how many refreshes a monitor shows each picture, so that it comes closest to the frame rate that was set.
+fn refreshes(hz: f32, cfg: &Settings) -> u32 {
+    let rate = [60.0, 120.0, f32::MAX][cfg.fps as usize];
+    (hz / rate).round().max(1.0) as u32
 }
 
 /// Fills in what the shaders need to know about this frame. Returns how many piles to draw.
@@ -341,6 +356,16 @@ mod tests {
         assert!(white(376, 5..595) > 0.95, "at the bottom: {}", white(376, 5..595));
         let sky: f32 = (20..160).map(|y| white(y, 0..600)).sum::<f32>() / 140.0;
         assert!(sky > 0.001 && sky < 0.2, "in the air: {sky}");
+    }
+
+    #[test]
+    fn every_monitor_comes_close_to_the_frame_rate_that_was_set() {
+        for hz in [60.0, 75.0, 100.0, 144.0, 165.0, 240.0, 280.0, 360.0, 480.0, 540.0, 1000.0] {
+            let [low, mid, max] = [0.0, 1.0, 2.0].map(|fps| hz / refreshes(hz, &Settings { fps, ..Default::default() }) as f32);
+            assert!((50.0..=75.0).contains(&low), "60 became {low} at {hz} Hz");
+            assert!((100.0..=165.0).contains(&mid) || mid == hz && hz < 100.0, "120 became {mid} at {hz} Hz");
+            assert_eq!(max, hz);
+        }
     }
 
     /// Renders every preset for a person to look at: SNOW_PICTURES=folder cargo test -- --ignored pictures

@@ -1,6 +1,6 @@
 //! One table describes every setting. The struct, the save file, the presets and the menu rows all come from it.
 
-use std::{env, fs, io, path::PathBuf, thread, time::Duration};
+use std::{env, fs, io, io::Write, path::PathBuf, thread, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -222,7 +222,11 @@ impl Settings {
         let path = path(name);
         fs::create_dir_all(path.parent().unwrap())?;
         let new = path.with_extension("new");
-        fs::write(&new, self.to_text())?;
+        let mut file = fs::File::create(&new)?;
+        file.write_all(self.to_text().as_bytes())?;
+        // Without this the new name can reach the disk before the text, and a power cut in between leaves an empty file.
+        file.sync_all()?;
+        drop(file);
         fs::rename(new, path)
     }
 }

@@ -4,7 +4,10 @@
 use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAGE, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, W};
 use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index};
 use crate::sprites::{Rng, lerp};
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 /// Everything above this line that is no button drags the window.
 const TITLE: i32 = 56;
@@ -154,9 +157,11 @@ impl Panel {
         Panel::new(cfg, std::array::from_fn(|i| Settings::load(&slot(i))))
     }
 
-    /// Tells the user something in the help area.
-    pub fn say(&mut self, text: String) {
-        self.note = Some(text);
+    /// Tells the user in the help area what went wrong. Windows words it in the user's language, but the menu can only write English letters.
+    pub fn fail(&mut self, what: &str, e: io::Error) {
+        let why = e.to_string();
+        let code = e.raw_os_error().map_or(String::new(), |n| format!(" (Windows error {n})"));
+        self.note = Some(if why.is_ascii() { format!("{what}: {why}") } else { format!("{what}: {}{code}", e.kind()) });
     }
 
     /// Everything on the current tab that reacts to the mouse. Drawing and clicking share this one list.
@@ -389,11 +394,10 @@ impl Panel {
             }
             Save(i) => {
                 if self.looks[i].is_none() || self.sure(item) {
-                    let saved = self.cfg.save(&slot(i));
-                    self.note = Some(match saved {
-                        Ok(()) => format!("Saved in slot {}.", i + 1),
-                        Err(e) => format!("Could not save this look: {e}"),
-                    });
+                    match self.cfg.save(&slot(i)) {
+                        Ok(()) => self.note = Some(format!("Saved in slot {}.", i + 1)),
+                        Err(e) => self.fail("Could not save this look", e),
+                    }
                     self.looks[i] = Settings::load(&slot(i));
                 }
             }
@@ -1012,6 +1016,16 @@ mod tests {
         assert_eq!(click(&mut p, Clear, 5), Some(Act::Clear));
         assert_eq!(click(&mut p, Autostart, 5), Some(Act::Autostart(true)));
         assert_eq!(click(&mut p, Quit, 5), Some(Act::Quit));
+    }
+
+    #[test]
+    fn errors_are_told_in_letters_the_menu_has() {
+        let mut p = panel();
+        p.fail("Could not save", io::Error::new(io::ErrorKind::PermissionDenied, "Zugriff nicht m\u{f6}glich"));
+        assert_eq!(p.note.take().unwrap(), "Could not save: permission denied");
+        p.fail("Could not save", io::Error::from_raw_os_error(32));
+        let note = p.note.unwrap();
+        assert!(note.is_ascii() && note.contains("error 32"), "{note}");
     }
 
     #[test]
