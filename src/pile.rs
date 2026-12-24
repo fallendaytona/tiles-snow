@@ -129,6 +129,8 @@ pub struct Pile {
     stir: f32,
     /// Seconds for which the ends are still cliffs after the cursor pushed the snow
     swept: f32,
+    /// How fast, sideways and down, the cursor went through this snow, fading once it has gone
+    pub shove: [f32; 2],
     /// Something may still change by itself
     live: bool,
     /// The columns that may have snow sliding over them
@@ -141,7 +143,7 @@ pub struct Pile {
 impl Pile {
     pub fn new(width: f32, cell: f32, open: bool, seed: f32) -> Pile {
         let n = (width / cell).ceil().max(1.0) as usize;
-        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, slope: 1.0, stir: 0.0, swept: 0.0, live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
+        Pile { cols: vec![Col::default(); n], cell, offset: 0, seed, high: 0.0, open, slope: 1.0, stir: 0.0, swept: 0.0, shove: [0.0; 2], live: false, flows: 0..0, next: vec![[0.0; 2]; n], flip: false }
     }
 
     pub fn len(&self) -> usize {
@@ -320,6 +322,7 @@ impl Pile {
         let grab = 1.0 - (-fast * dt / (0.45 * b.size)).exp();
         let hold = 1.0 - (-dt / 0.016).exp();
         let fly = ((fast - 350.0) / 4500.0).clamp(0.0, 0.16) * grab;
+        self.shove = b.vel;
         let mut thrown = 0.0;
         for i in self.span(b.x - 3.0 * b.size, b.x + 3.0 * b.size) {
             let side = ((i as f32 + 0.5) * self.cell - b.x) / b.size;
@@ -375,6 +378,13 @@ impl Pile {
         if self.open && self.swept > 0.0 {
             self.brink(scale, &mut off);
         }
+        if self.swept > 0.0 {
+            // What the cursor shoves over leaves at the cursor's own speed, as far as flakes can be flung.
+            for (end, out) in [-1.0, 1.0].into_iter().enumerate() {
+                off[end][1] = off[end][0] * out * (self.shove[0] * out).clamp(KICK * scale, 1800.0 * scale);
+            }
+        }
+        self.shove = self.shove.map(|v| v - v * (dt / 0.2).min(1.0));
         off
     }
 
@@ -387,16 +397,14 @@ impl Pile {
     /// as if against a wall. What sticks out beyond that round goes over.
     fn brink(&mut self, scale: f32, off: &mut [Spill; 2]) {
         let (n, cell) = (self.len(), self.cell);
-        for (end, out) in [-1.0, 1.0].into_iter().enumerate() {
+        for (end, off) in off.iter_mut().enumerate() {
             for k in 0..n.div_ceil(2) {
                 let i = if end == 0 { k } else { n - 1 - k };
                 let x = (k as f32 + 0.5) * cell;
                 // Any face left standing at the very end would look like a little wall.
                 let over = self.cols[i].top() - (2.0 * LIP * scale * x).sqrt() * (x / (NOSE * scale)).min(1.0);
                 if over > 0.0 {
-                    let [got, speed] = self.cols[i].take(over);
-                    off[end][0] += got * cell;
-                    off[end][1] += got * cell * out * speed.abs().max(KICK * scale);
+                    off[0] += self.cols[i].take(over)[0] * cell;
                     self.live = true;
                 }
             }

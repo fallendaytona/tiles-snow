@@ -1,6 +1,6 @@
 [package]
 name = "snow-window"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2024"
 description = "Snow that falls over the desktop and piles up on windows"
 

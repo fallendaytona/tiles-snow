@@ -16,8 +16,6 @@ pub const FINE: u32 = 4;
 /// Bits of powder in the air at once, and pieces of piles. Beyond that bits hold more snow each, and pieces get wider.
 const BITS_MAX: usize = 4000;
 const SLABS_MAX: usize = 400;
-/// Fastest that snow leaves a window's end after the cursor shoved it, in px/s.
-const SHOVED: f32 = 90.0;
 /// It breaks off in pieces of at least and at most this many square px. Less falls as specks: a piece that small looks like a dash.
 const LUMP: [f32; 2] = [80.0, 700.0];
 /// Windows 11 rounds window corners; snow starts a little further in, where the edge is flat.
@@ -1114,9 +1112,9 @@ impl World {
                     continue;
                 }
                 let [vol, push] = take(spill);
-                // Snow that the cursor shoves over drops from the lip. At the cursor's speed it would jump far out.
-                let most = if shoved { SHOVED * scale } else { f32::MAX };
-                let speed = (push / vol).clamp(-most, most);
+                let speed = push / vol;
+                // Down with the cursor, or up, as well as sideways
+                let down = if shoved { p.pile.shove[1].clamp(-1800.0 * scale, 1800.0 * scale) } else { 0.0 };
                 // It leaves from the pile's own end, as thick as the pile is there. Set apart from it, it would seem to come out of nowhere.
                 let (edge, out, last) = if end == 0 { (p.rect.l + INSET, -1.0, 0) } else { (p.rect.r - INSET, 1.0, p.pile.len() - 1) };
                 let high = p.pile.top(last).max(2.0 * scale);
@@ -1126,13 +1124,14 @@ impl World {
                 for _ in 0..pieces {
                     let rng = &mut self.air.rng;
                     let at = [edge - out * rng.range(0.0, 10.0) * scale, p.rect.t - rng.range(0.0, 0.25) * deep];
-                    let vel = [p.vel[0] + speed * rng.range(0.4, 1.0) + out * rng.range(5.0, 50.0) * scale, p.vel[1] * 0.5 + rng.range(-45.0, 40.0) * scale];
+                    let vel = [p.vel[0] + speed * rng.range(0.85, 1.15), p.vel[1] * 0.5 + down + rng.range(-45.0, 40.0) * scale];
                     self.air.lump(vol / pieces as f32, at, out, vel, from);
                 }
                 if pieces == 0 {
                     self.air.puff(cfg, vol, from, |rng| {
                         let at = [edge + out * rng.range(0.0, speed.abs() * dt), p.rect.t - rng.f() * high];
-                        [at, [p.vel[0] + speed * rng.range(0.5, 1.0) + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + rng.range(0.0, 60.0) * scale]]
+                        let along = if shoved { rng.range(0.85, 1.15) } else { rng.range(0.5, 1.0) };
+                        [at, [p.vel[0] + speed * along + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + down + rng.range(0.0, 60.0) * scale]]
                     });
                 }
             }
@@ -1578,6 +1577,8 @@ mod tests {
                 w.screens[0].flakes.clear();
                 let calm = Settings { snowing: 0.0, ..cfg };
                 let (below, mut wall, mut far, mut gap, mut most, mut lumps) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX, 0, 0);
+                // The cursor is there already, as a real one would be, not arriving out of nowhere.
+                w.cursor = Some([500.0, 290.0]);
                 for k in 0..45 {
                     let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * speed / (to - 500.0).abs()).min(1.0), 290.0];
                     w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
@@ -1597,7 +1598,7 @@ mod tests {
                 run(&mut w, &calm, &mut wins, 5.0);
                 let fell = w.screens[0].ground.volume() - below;
                 assert!(wall < 7.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
-                assert!(far < 80.0, "pixels {pixels}, to {to}: snow jumped {far} px away from the window");
+                assert!(far < 0.7 * speed, "pixels {pixels}, to {to}: snow got {far} px from the window, farther than that push can fling it");
                 assert!(gap < 2.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
                 assert!(face < 1.0, "pixels {pixels}, to {to}: {face} px was left standing at the very end, like a little wall");
                 assert!(most < 100, "pixels {pixels}, to {to}: {most} bits of snow were coming down at once");
@@ -1765,6 +1766,7 @@ mod tests {
             w.screens[0].flakes.clear();
             let calm = Settings { snowing: 0.0, ..cfg };
             let (before, mut biggest) = (w.piles[0].pile.volume(), 0.0f32);
+            w.cursor = Some([640.0, 296.0]);
             for k in 0..45 {
                 let hand = |t: f32| [(640.0 + 115.0 * (k as f32 * TICK + t)).min(720.0), 296.0];
                 w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
@@ -1776,5 +1778,48 @@ mod tests {
         let [(small, little), (big, much)] = [6.0, 40.0].map(push);
         assert!(little > 50.0 && small < 120.0, "off a thin layer came {little} square px, the biggest piece of it {small}");
         assert!(much > 400.0 && big > 250.0, "off a deep one came {much} square px, the biggest piece of it {big}");
+    }
+
+    /// Asked for by the user: what falls off must move as fast as the cursor that pushed it off.
+    #[test]
+    fn snow_leaves_a_window_as_fast_as_the_cursor_pushes_it() {
+        // The middle one of the speeds, sideways and down, at which pieces leave the right end
+        let leaves = |[speed, down]: [f32; 2]| {
+            let cfg = Settings { amount: 2000.0, speed: 300.0, build: 400.0, max_window: 40.0, front: 0.0, behind: 0.0, ..quiet() };
+            let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
+            run(&mut w, &cfg, &mut wins, 40.0);
+            w.screens[0].flakes.clear();
+            let calm = Settings { snowing: 0.0, ..cfg };
+            let (mut seen, mut vel) = (vec![], vec![]);
+            // The lower end of its path is 2 px above the window.
+            let from = [450.0, 298.0 - down.max(0.0) * 270.0 / speed];
+            w.cursor = Some(from);
+            for k in 0..45 {
+                let hand = |t: f32| {
+                    let t = (k as f32 * TICK + t).min(270.0 / speed);
+                    [from[0] + speed * t, from[1] + down * t]
+                };
+                w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
+                for s in &w.air.slabs {
+                    if !seen.contains(&s.r.to_bits()) {
+                        seen.push(s.r.to_bits());
+                        vel.push(s.vel);
+                    }
+                }
+            }
+            [0, 1].map(|i| {
+                let mut all: Vec<f32> = vel.iter().map(|v| v[i]).collect();
+                all.sort_by(f32::total_cmp);
+                all[all.len() / 2]
+            })
+        };
+        for speed in [120.0, 300.0, 800.0] {
+            let got = leaves([speed, 0.0])[0];
+            assert!(got > 0.7 * speed && got < 1.3 * speed, "pushed at {speed} px/s, it left at {got}");
+        }
+        for down in [-150.0f32, 150.0] {
+            let got = leaves([600.0, down])[1];
+            assert!(got * down.signum() > 0.3 * down.abs(), "pushed {down} px/s down, it left at {got}");
+        }
     }
 }
