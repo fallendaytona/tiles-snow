@@ -30,6 +30,8 @@ const DOME: f32 = 25.0;
 const CRUST: f32 = 5.0;
 /// Snow keeps going over the ends of a window for this many seconds after a push.
 const STIR: f32 = 1.5;
+/// Radius of the lip that snow forms where the cursor shoves it over the end of a window, in px.
+const LIP: f32 = 10.0;
 /// Aging is too slow to need every step, so the columns take turns: one in `TURNS` each step.
 pub const TURNS: usize = 15;
 
@@ -358,32 +360,35 @@ impl Pile {
     pub fn step(&mut self, dt: f32, slope: f32, scale: f32) -> [Spill; 2] {
         let mut off = [[0.0; 2]; 2];
         (self.slope, self.stir, self.swept) = (slope, self.stir - dt, self.swept - dt);
-        // The steepest that snow on the move may stand, in px from column to column
-        let steep = (slope * 1.35).min(2.5) * self.cell;
         if self.live {
             self.live = self.topple(dt, slope * self.cell, scale, &mut off);
             self.live |= self.round(dt, scale);
             if self.sliding() {
                 self.slide(dt, slope, scale, &mut off);
-                self.shave(steep, scale);
+                self.shave((slope * 1.35).min(2.5) * self.cell, scale);
                 self.dome(dt, scale);
                 self.live = true;
             }
         }
         if self.open && self.swept > 0.0 {
-            self.brink(steep, scale, &mut off);
+            self.brink(scale, &mut off);
         }
         off
     }
 
-    /// Snow that the cursor drives to the end of a window goes over it instead of standing there as if against a wall:
-    /// from either edge inwards it rises no more than `steep` px from column to column.
-    fn brink(&mut self, steep: f32, scale: f32, off: &mut [Spill; 2]) {
+    /// Has the cursor shoved this snow just now?
+    pub fn swept(&self) -> bool {
+        self.swept > 0.0
+    }
+
+    /// Snow that the cursor shoves to the end of a window rounds off over the edge, instead of standing there
+    /// as if against a wall. What sticks out beyond that round goes over.
+    fn brink(&mut self, scale: f32, off: &mut [Spill; 2]) {
         let (n, cell) = (self.len(), self.cell);
         for (end, out) in [-1.0, 1.0].into_iter().enumerate() {
             for k in 0..n.div_ceil(2) {
                 let i = if end == 0 { k } else { n - 1 - k };
-                let over = self.cols[i].top() - steep * (k as f32 + 0.5);
+                let over = self.cols[i].top() - (2.0 * LIP * scale * (k as f32 + 0.5) * cell).sqrt();
                 if over > 0.0 {
                     let [got, speed] = self.cols[i].take(over);
                     off[end][0] += got * cell;

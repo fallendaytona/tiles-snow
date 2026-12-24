@@ -16,6 +16,8 @@ pub const FINE: u32 = 4;
 /// Bits of powder in the air at once, and pieces of piles. Beyond that bits hold more snow each, and pieces get wider.
 const BITS_MAX: usize = 4000;
 const SLABS_MAX: usize = 400;
+/// Fastest that snow leaves a window's end after the cursor shoved it, in px/s.
+const SHOVED: f32 = 90.0;
 /// Windows 11 rounds window corners; snow starts a little further in, where the edge is flat.
 pub const INSET: f32 = 4.0;
 
@@ -1071,7 +1073,10 @@ impl World {
                     continue;
                 }
                 let [vol, push] = take(spill);
-                let speed = push / vol;
+                // Snow that the cursor shoves over drops from the lip. At the cursor's speed it would jump far out.
+                let shoved = p.pile.swept();
+                let most = if shoved { SHOVED * scale } else { f32::MAX };
+                let speed = (push / vol).clamp(-most, most);
                 let (edge, out) = if end == 0 { (p.rect.l, -1.0) } else { (p.rect.r, 1.0) };
                 self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z, y: p.rect.t }, |rng| {
                     let at = [edge + out * rng.range(0.0, 3.0 + speed.abs() * dt), p.rect.t - rng.range(0.0, 7.0) * scale];
@@ -1507,26 +1512,30 @@ mod tests {
         }
     }
 
-    /// Asked for by the user: snow that the cursor pushes off a window must not stand at its end as if against a wall.
+    /// Asked for by the user: snow that the cursor pushes off a window must not stand at its end as if against a wall,
+    /// and must drop from there instead of jumping away.
     #[test]
-    fn snow_pushed_to_the_end_of_a_window_goes_over_it() {
+    fn snow_pushed_to_the_end_of_a_window_pours_over_it() {
         for pixels in [0.0, 1.0] {
-            // Where the cursor goes, from the middle, and the pile's last column on that side
-            for (to, end) in [(670.0, 391.0), (330.0, 0.0)] {
+            // Where the cursor goes from the middle, how fast in px/s, and the pile's last column on that side
+            for (to, speed, end) in [(670.0f32, 250.0, 391.0), (285.0, 250.0, 0.0), (715.0, 1200.0, 391.0)] {
                 let cfg = Settings { pixels, amount: 2000.0, speed: 300.0, build: 400.0, front: 0.0, behind: 0.0, ..quiet() };
                 let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
                 run(&mut w, &cfg, &mut wins, 40.0);
                 w.screens[0].flakes.clear();
                 let calm = Settings { snowing: 0.0, ..cfg };
-                let (below, mut wall) = (w.screens[0].ground.volume(), 0.0f32);
+                let (below, mut wall, mut far) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32);
                 for k in 0..45 {
-                    let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * 1.5).min(1.0), 290.0];
+                    let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * speed / (to - 500.0).abs()).min(1.0), 290.0];
                     w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
                     wall = wall.max(w.piles[0].pile.at(end));
+                    // What went over the end comes from the window, what the cursor throws into the air does not.
+                    far = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(far, |far, b| far.max(300.0 - b.pos[0]).max(b.pos[0] - 700.0));
                 }
                 run(&mut w, &calm, &mut wins, 5.0);
                 let fell = w.screens[0].ground.volume() - below;
-                assert!(wall < 4.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
+                assert!(wall < 7.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
+                assert!(far < 80.0, "pixels {pixels}, to {to}: snow jumped {far} px away from the window");
                 assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
             }
         }
