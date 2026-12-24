@@ -4,7 +4,7 @@ use crate::audio::Ears;
 use crate::desktop::{self, Desktop, Monitor};
 use crate::gfx::{Frame, Gfx, MAX_PILES, MAX_WINS, Overlay};
 use crate::settings::Settings;
-use crate::snow::{INSET, Music, Rect, TICK, World};
+use crate::snow::{INSET, Music, Rect, TICK, World, on};
 use crate::sprites::{rgb, snap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
@@ -38,10 +38,6 @@ const CLASS: PCWSTR = w!("SnowWindowOverlay");
 
 unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST { LRESULT(HTTRANSPARENT as isize) } else { unsafe { DefWindowProcW(h, msg, w, l) } }
-}
-
-fn on(v: f32) -> bool {
-    v > 0.5
 }
 
 pub fn run() {

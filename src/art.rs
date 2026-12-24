@@ -653,17 +653,4 @@ mod tests {
         // Anything outside of plain ASCII shows up as a question mark instead of failing.
         assert_eq!(font.wide("\u{e4}\u{7}"), 2 * font.wide("?"));
     }
-
-    #[test]
-    #[ignore = "writes pictures"]
-    fn empty_book() {
-        let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
-        let mut c = book(&Font::new(32, true, false));
-        for (i, s) in icons().iter().enumerate() {
-            c.icon(s, 42, 88 + i as i32 * 38, Some(&GOLD));
-            c.icon(s, 250 + i as i32 * 30, 88, None);
-        }
-        let all: Vec<u8> = c.0.iter().flat_map(|c| (c | 0xFF00_0000).to_le_bytes()).collect();
-        std::fs::write(format!("{out}/book_{W}x{H}.bgra"), all).unwrap();
-    }
 }

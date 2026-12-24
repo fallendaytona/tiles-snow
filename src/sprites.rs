@@ -100,15 +100,18 @@ fn crystal(rng: &mut Rng) -> Sprite {
         let a = ((y.atan2(x) + sixth / 2.0).rem_euclid(sixth) - sixth / 2.0).abs();
         let r = x.hypot(y);
         let p = [r * a.cos(), r * a.sin()];
-        let near = lines.iter().map(|(a, b)| distance(p, *a, *b)).fold(r - core, f32::min);
+        let near = lines.iter().map(|(a, b)| to_path(p, *a, *b).0).fold(r - core, f32::min);
         ((thick - near) * 28.0).clamp(0.0, 1.0)
     })
 }
 
-fn distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+/// Distance from `p` to the line `a`-`b`, and the direction away from it.
+pub fn to_path(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, [f32; 2]) {
     let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
-    let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1])).clamp(0.0, 1.0);
-    (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t)
+    let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-6)).clamp(0.0, 1.0);
+    let off = [ap[0] - ab[0] * t, ap[1] - ab[1] * t];
+    let d = off[0].hypot(off[1]);
+    (d, off.map(|v| v / d.max(1.0)))
 }
 
 type Cells = [[bool; GRID]; GRID];

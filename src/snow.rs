@@ -2,7 +2,7 @@
 
 use crate::pile::{Blade, CELL, Pile, Spill, TURNS};
 use crate::settings::Settings;
-use crate::sprites::{BITS, CLUMPS, CRYSTALS, GRID, Rng, Sprite, lerp, make, rgb};
+use crate::sprites::{BITS, CLUMPS, CRYSTALS, GRID, Rng, Sprite, lerp, make, rgb, to_path};
 use std::{
     f32::consts::TAU,
     mem::{replace, take},
@@ -144,7 +144,7 @@ fn sink(v: f32, gain: f32, top: f32) -> f32 {
     (v + gain) / (1.0 + gain * v.abs() / (top * top))
 }
 
-fn on(v: f32) -> bool {
+pub fn on(v: f32) -> bool {
     v > 0.5
 }
 
@@ -544,15 +544,14 @@ impl World {
         self.wind.span = areas.iter().fold([f32::MAX, f32::MIN], |s, (r, _)| [s[0].min(r.l), s[1].max(r.r)]);
     }
 
-    /// Takes over changed settings. `seed` picks the set of random clumps. Returns true if the sprites were redrawn.
-    pub fn apply(&mut self, cfg: &Settings, seed: u64, redraw: bool) -> bool {
+    /// Takes over changed settings. `seed` picks the set of random clumps.
+    pub fn apply(&mut self, cfg: &Settings, seed: u64, redraw: bool) {
         if redraw {
             self.air.sprites = make(cfg, seed);
         }
         for s in &mut self.screens {
             s.flakes.iter_mut().for_each(|f| f.style(cfg, &self.air.sprites, self.air.scale));
         }
-        redraw
     }
 
     /// Points a fresh window list at the piles those windows already have.
@@ -1142,15 +1141,6 @@ impl World {
     }
 }
 
-/// Distance from `p` to the line `a`-`b`, and the direction away from it.
-fn to_path(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, [f32; 2]) {
-    let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
-    let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-6)).clamp(0.0, 1.0);
-    let off = [ap[0] - ab[0] * t, ap[1] - ab[1] * t];
-    let d = off[0].hypot(off[1]);
-    (d, off.map(|v| v / d.max(1.0)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,10 +1166,6 @@ mod tests {
         }
     }
 
-    fn snow(p: &Pile) -> f32 {
-        p.volume()
-    }
-
     fn quiet() -> Settings {
         Settings { gusts: 0.0, wind: 0.0, turbulence: 0.0, melt: 0.0, build: 100.0, px_size: 3.0, ..Default::default() }
     }
@@ -1191,8 +1177,8 @@ mod tests {
             let mut w = world(&cfg);
             let mut wins = [win(1, 300.0, 300.0, 700.0, 600.0)];
             run(&mut w, &cfg, &mut wins, 60.0);
-            assert!(snow(&w.piles[0].pile) > 500.0, "window, pixels {pixels}: {}", snow(&w.piles[0].pile));
-            assert!(snow(&w.screens[0].ground) > 1000.0, "bottom, pixels {pixels}");
+            assert!(w.piles[0].pile.volume() > 500.0, "window, pixels {pixels}: {}", w.piles[0].pile.volume());
+            assert!(w.screens[0].ground.volume() > 1000.0, "bottom, pixels {pixels}");
             run(&mut w, &cfg, &mut wins, 900.0);
             assert!(w.piles[0].pile.high <= cfg.max_window + 14.0 * w.piles[0].pile.cell, "window pile grew past its limit");
             assert!(w.screens[0].ground.high <= cfg.max_ground + 14.0 * w.screens[0].ground.cell, "bottom pile grew past its limit");
@@ -1239,7 +1225,7 @@ mod tests {
             let mut w = world(&cfg);
             let mut wins = [win(3, 500.0, 480.0, 700.0, 580.0), win(1, 400.0, 400.0, 800.0, 600.0), win(2, 100.0, 100.0, 1100.0, 700.0)];
             run(&mut w, &cfg, &mut wins, 180.0);
-            let deep = [0, 1].map(|i| snow(&w.piles[wins[i].pile.unwrap()].pile) / wins[i].rect.width());
+            let deep = [0, 1].map(|i| w.piles[wins[i].pile.unwrap()].pile.volume() / wins[i].rect.width());
             assert!(deep.iter().all(|d| *d > 3.0), "pixels {pixels}: only {deep:?} px deep after three minutes");
         }
     }
@@ -1250,25 +1236,25 @@ mod tests {
         let mut w = world(&cfg);
         let mut wins = vec![win(1, 300.0, 300.0, 700.0, 600.0)];
         run(&mut w, &cfg, &mut wins, 60.0);
-        let before = snow(&w.piles[0].pile);
+        let before = w.piles[0].pile.volume();
         // A slow drag loses nothing.
         for _ in 0..60 {
             wins[0].rect.l += 3.0;
             wins[0].rect.r += 3.0;
             run(&mut w, &cfg, &mut wins, TICK * 1.01);
         }
-        let after = snow(&w.piles[0].pile);
+        let after = w.piles[0].pile.volume();
         assert!(after > before * 0.98, "slow drag shook snow off: {before} to {after}");
         // One fast drag: 0.4 seconds, 500 px, speeding up and slowing down like a hand does.
         let calm = Settings { snowing: 0.0, ..cfg.clone() };
         let mut drag = |w: &mut World, path: &dyn Fn(f32) -> f32, seconds: f32| {
-            let (before, home) = (snow(&w.piles[0].pile), wins[0].rect);
+            let (before, home) = (w.piles[0].pile.volume(), wins[0].rect);
             for i in 1..=(seconds / TICK) as usize {
                 let x = path(i as f32 * TICK);
                 (wins[0].rect.l, wins[0].rect.r) = (home.l + x, home.r + x);
                 run(w, &calm, &mut wins, TICK * 1.01);
             }
-            1.0 - snow(&w.piles[0].pile) / before
+            1.0 - w.piles[0].pile.volume() / before
         };
         let lost = drag(&mut w, &|t| 250.0 * (1.0 - (t / 0.4 * PI).cos()), 0.4);
         assert!(lost > 0.08 && lost < 0.45, "one fast drag lost {lost}");
@@ -1276,11 +1262,11 @@ mod tests {
         let lost = drag(&mut w, &|t| 150.0 * (t * 3.0 * TAU).sin(), 1.0);
         assert!(lost > 0.3 && lost < 0.8, "a hard shake lost {lost}");
         // Closing turns the rest into falling clumps, which reach the bottom.
-        let ground = snow(&w.screens[0].ground);
+        let ground = w.screens[0].ground.volume();
         run(&mut w, &calm, &mut [], TICK * 1.01);
         assert!(w.piles.is_empty() && !w.air.slabs.is_empty());
         run(&mut w, &calm, &mut [], 5.0);
-        assert!(w.air.slabs.is_empty() && w.air.bits.is_empty() && snow(&w.screens[0].ground) > ground);
+        assert!(w.air.slabs.is_empty() && w.air.bits.is_empty() && w.screens[0].ground.volume() > ground);
     }
 
     #[test]
@@ -1298,12 +1284,12 @@ mod tests {
         go(&mut w, 40.0);
         let half = |w: &World, from: f32| (0..20).map(|i| w.piles[0].pile.at(from + i as f32 * 10.0)).sum::<f32>() / 20.0;
         assert!(half(&w, 50.0) > 3.0 && half(&w, 400.0) > 3.0, "the window has snow on {} and {} px", half(&w, 50.0), half(&w, 400.0));
-        assert!(w.screens.iter().all(|s| snow(&s.ground) > 500.0));
+        assert!(w.screens.iter().all(|s| s.ground.volume() > 500.0));
 
-        let before = snow(&w.screens[0].ground);
+        let before = w.screens[0].ground.volume();
         w.set_screens(&[(SCREEN, 760.0)]);
         go(&mut w, 1.0);
-        assert!(w.screens.len() == 1 && snow(&w.screens[0].ground) > before * 0.95, "the monitor that stayed lost its snow");
+        assert!(w.screens.len() == 1 && w.screens[0].ground.volume() > before * 0.95, "the monitor that stayed lost its snow");
     }
 
     #[test]
@@ -1311,12 +1297,12 @@ mod tests {
         let cfg = quiet();
         let mut w = world(&cfg);
         run(&mut w, &cfg, &mut [win(1, 300.0, 300.0, 700.0, 600.0)], 40.0);
-        let before = snow(&w.piles[0].pile);
+        let before = w.piles[0].pile.volume();
         // Another virtual desktop: gone from the list, but neither closed nor minimized.
         w.screens[0].wins.clear();
         w.whole(&cfg, &mut [], &|_| false, &|_| [0.0; 2], Music::default());
         // A trickle off the ends of a full pile is fine, falling down is not.
-        assert!(snow(&w.piles[0].pile) > before * 0.99);
+        assert!(w.piles[0].pile.volume() > before * 0.99);
     }
 
     #[test]
@@ -1341,7 +1327,7 @@ mod tests {
         let mut w = world(&cfg);
         run(&mut w, &cfg, &mut [], 120.0);
         let calm = Settings { snowing: 0.0, ..cfg };
-        let (before, depth) = (snow(&w.screens[0].ground), w.screens[0].ground.at(450.0));
+        let (before, depth) = (w.screens[0].ground.volume(), w.screens[0].ground.at(450.0));
         for k in 0..=15 {
             w.whole(&calm, &mut [], &|_| true, &|t| [400.0 + 20.0 * k as f32 + 600.0 * t, 755.0], Music::default());
         }
@@ -1352,7 +1338,7 @@ mod tests {
         let g = &w.screens[0].ground;
         assert!(depth > 5.0 && g.at(450.0) < depth * 0.7, "behind it {depth} became {}", g.at(450.0));
         assert!((700..780).any(|x| g.at(x as f32) > depth * 1.5), "nothing heaped up ahead");
-        assert!((snow(g) - before).abs() < before * 0.03, "{before} became {}", snow(g));
+        assert!((g.volume() - before).abs() < before * 0.03, "{before} became {}", g.volume());
     }
 
     /// Asked for by the user: playing with the piles must not leave spikes.
@@ -1366,7 +1352,7 @@ mod tests {
             // Heaps higher than the limit would sink in.
             let calm = Settings { snowing: 0.0, max_ground: 400.0, ..cfg };
             let hand = |t: f32| [600.0 + 330.0 * (t * 0.8 * TAU).sin(), 735.0 + 14.0 * (t * 2.3 * TAU).sin()];
-            let (before, depth, mut worst) = (snow(&w.screens[0].ground), w.screens[0].ground.at(600.0), 0.0f32);
+            let (before, depth, mut worst) = (w.screens[0].ground.volume(), w.screens[0].ground.at(600.0), 0.0f32);
             for k in 0..60 {
                 w.whole(&calm, &mut [], &|_| true, &|t| hand(k as f32 * TICK + t), Music::default());
                 let g = &w.screens[0].ground;
@@ -1377,7 +1363,7 @@ mod tests {
             run(&mut w, &calm, &mut [], 3.0);
             let g = &w.screens[0].ground;
             assert!(g.at(600.0) < depth * 0.6, "pixels {pixels}: {depth} px became {}, that is no track", g.at(600.0));
-            assert!((snow(g) - before).abs() < before * 0.02, "pixels {pixels}: {before} became {}", snow(g));
+            assert!((g.volume() - before).abs() < before * 0.02, "pixels {pixels}: {before} became {}", g.volume());
         }
     }
 
@@ -1391,13 +1377,13 @@ mod tests {
             run(&mut w, &cfg, &mut wins, 60.0);
             let calm = Settings { snowing: 0.0, ..cfg };
             w.screens[0].flakes.clear();
-            let (pile, ground) = (snow(&w.piles[0].pile), snow(&w.screens[0].ground));
+            let (pile, ground) = (w.piles[0].pile.volume(), w.screens[0].ground.volume());
             // Asked for by the user: it comes down as a pile, not as a cloud of dots.
             run(&mut w, &calm, &mut [], 0.3);
             let whole: f32 = w.air.slabs.iter().flat_map(|s| &s.cols).map(|c| (c[1] - c[0]) * CELL).sum();
             assert!(whole > pile * 0.7 && w.air.slabs.len() < 30, "pixels {pixels}: of {pile}, {whole} is left in {} pieces", w.air.slabs.len());
             run(&mut w, &calm, &mut [], 4.0);
-            let got = snow(&w.screens[0].ground) - ground;
+            let got = w.screens[0].ground.volume() - ground;
             assert!(w.air.slabs.is_empty() && w.air.bits.is_empty() && got > pile * 0.85 && got < pile * 1.05, "pixels {pixels}: {pile} fell, {got} arrived");
         }
     }
@@ -1435,15 +1421,15 @@ mod tests {
         run(&mut w, &cfg, &mut wins, 90.0);
         let calm = Settings { snowing: 0.0, ..cfg };
         w.screens[0].flakes.clear();
-        let before = snow(&w.piles[0].pile);
+        let before = w.piles[0].pile.volume();
         for up in [30.0, 45.0, 45.0, 0.0] {
             (wins[0].rect.t, wins[0].rect.b) = (wins[0].rect.t - up, wins[0].rect.b - up);
             run(&mut w, &calm, &mut wins, TICK * 1.01);
         }
-        let low = snow(&w.piles[0].pile);
+        let low = w.piles[0].pile.volume();
         assert!(low < before * 0.95 && w.air.slabs.iter().any(|f| f.vel[1] < 0.0), "{before} became {low}: nothing flew up");
         run(&mut w, &calm, &mut wins, 3.0);
-        let after = snow(&w.piles[0].pile);
+        let after = w.piles[0].pile.volume();
         assert!(after > before * 0.75 && after > low, "{before} became {low}, then {after}");
     }
 
@@ -1488,10 +1474,10 @@ mod tests {
         let mut cfg = quiet();
         let mut w = world(&cfg);
         run(&mut w, &cfg, &mut [win(1, 300.0, 300.0, 700.0, 600.0)], 60.0);
-        let before = snow(&w.piles[0].pile);
+        let before = w.piles[0].pile.volume();
         cfg.pixels = 1.0;
         w.apply(&cfg, 1, true);
-        let after = snow(&w.piles[0].pile);
+        let after = w.piles[0].pile.volume();
         assert!((after - before).abs() < before * 0.1, "{before} became {after}");
         run(&mut w, &cfg, &mut [win(1, 300.0, 300.0, 700.0, 600.0)], 5.0);
     }
