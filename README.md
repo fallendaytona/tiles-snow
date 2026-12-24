@@ -11,6 +11,8 @@ Needs [Rust](https://rustup.rs). It was made with Rust 1.100 and the GNU toolcha
 cargo build --release
 ```
 
+For a copy to give to others, first set `$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"`, or your user folder's path ends up inside the program.
+
 The new program is `target\release\tiles-snow.exe`. Quit the running one, then copy it over `Tiles Snow.exe`.
 
 ## Check

@@ -10,6 +10,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+# Keeps the builder's user folder out of the program.
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 cargo build --release --locked --manifest-path "$root\Cargo.toml"
 if ($LASTEXITCODE) { throw 'The build failed.' }
 
