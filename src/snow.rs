@@ -4,7 +4,7 @@ use crate::pile::{Blade, CELL, Pile, Spill, TURNS};
 use crate::settings::Settings;
 use crate::sprites::{BITS, CLUMPS, CRYSTALS, GRID, Rng, Sprite, lerp, make, rgb, to_path};
 use std::{
-    f32::consts::TAU,
+    f32::consts::{PI, TAU},
     mem::{replace, take},
     ops::Range,
 };
@@ -16,8 +16,8 @@ pub const FINE: u32 = 4;
 /// Bits of powder in the air at once, and pieces of piles. Beyond that bits hold more snow each, and pieces get wider.
 const BITS_MAX: usize = 4000;
 const SLABS_MAX: usize = 400;
-/// It breaks off in pieces of at least and at most this many square px. Less falls as specks: a piece that small looks like a dash.
-const LUMP: [f32; 2] = [80.0, 700.0];
+/// Radius of the grains that snow shoved off a window leaves as, off a thin layer and off a deep heap.
+const GRAIN: [f32; 2] = [2.0, 3.2];
 /// Windows 11 rounds window corners; snow starts a little further in, where the edge is flat.
 pub const INSET: f32 = 4.0;
 
@@ -293,6 +293,8 @@ struct Bit {
     vol: f32,
     /// Its personality, from 0 to 1
     r: f32,
+    /// Radius of a round grain, 0 for powder
+    grain: f32,
     from: Origin,
 }
 
@@ -320,8 +322,6 @@ struct Slab {
     /// What crumbled off it but is not worth a bit of powder yet
     crumbs: f32,
     from: Origin,
-    /// How fast the air wears it down: 1 for a slab, 0 for a lump, which the push has packed
-    wear: f32,
     /// Where it starts in the GPU's list of depths, and its highest point
     offset: u32,
     high: f32,
@@ -356,7 +356,7 @@ impl Air {
         let one = if n > room { vol / room.max(1) as f32 } else { one };
         for _ in 0..n.min(room) {
             let [pos, vel] = each(&mut self.rng);
-            self.bits.push(Bit { pos, was: pos, vel, vol: one, r: self.rng.f(), from });
+            self.bits.push(Bit { pos, was: pos, vel, vol: one, grain: 0.0, r: self.rng.f(), from });
         }
     }
 
@@ -399,32 +399,20 @@ impl Air {
                         crumbs += got * pile.cell;
                     }
                 }
-                self.slabs.push(Slab { cols: part, pos, was: pos, vel, r: self.rng.f(), crumbs, from, wear: 1.0, offset: 0, high });
+                self.slabs.push(Slab { cols: part, pos, was: pos, vel, r: self.rng.f(), crumbs, from, offset: 0, high });
             }
             a = b;
         }
     }
 
-    /// A lump of `vol` square px breaks off at the end of a window. `edge` is where the pile ends and `out` is -1 at its left end.
-    /// It is drawn like the pile, and starts out half on it, so the heap is seen to go over in pieces.
-    fn lump(&mut self, vol: f32, [edge, top]: [f32; 2], out: f32, vel: [f32; 2], from: Origin) {
-        // Wider than it is high, and no two alike
-        let cell = CELL * self.scale;
-        let n = ((vol * 1.9).sqrt() * self.rng.range(0.85, 1.2) / cell).round().max(3.0) as usize;
-        let wide = n as f32 * cell;
-        let (half, tilt, r) = (vol / wide * 0.57, self.rng.range(-0.5, 0.5), self.rng.f());
-        let cols: Vec<[f32; 2]> = (0..n)
-            .map(|i| {
-                let t = (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-                let k = i as f32 * cell / self.scale + r * 90.0;
-                // Blunt at the ends, and ragged otherwise above than below
-                let (h, mid) = (half * (1.0 - t.powi(4)).sqrt(), half * (1.8 + tilt * t));
-                [mid - h * (1.0 + 0.2 * (k * 0.8).sin()), mid + h * (1.0 + 0.18 * (k * 0.45).sin() + 0.1 * (k * 1.2).sin())]
-            })
-            .collect();
-        let high = cols.iter().map(|c| c[1]).fold(0.0, f32::max);
-        let pos = [edge - out * 0.25 * wide - wide / 2.0, top + 0.8 * half];
-        self.slabs.push(Slab { cols, pos, was: pos, vel, r, crumbs: 0.0, from, wear: 0.0, offset: 0, high });
+    /// Snow shoved off a window leaves as small round grains, `r` px across the middle: more snow, more of them.
+    fn grains(&mut self, vol: f32, r: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
+        let n = ((vol / (PI * r * r)).round().max(1.0) as usize).min(BITS_MAX - self.bits.len());
+        for _ in 0..n {
+            let [pos, vel] = each(&mut self.rng);
+            let grain = r * self.rng.range(0.85, 1.15);
+            self.bits.push(Bit { pos, was: pos, vel, vol: vol / n as f32, grain, r: self.rng.f(), from });
+        }
     }
 }
 
@@ -995,7 +983,7 @@ impl World {
             s.pos = [0, 1].map(|i| s.pos[i] + s.vel[i] * dt);
 
             // The air wears it down, most of all at its ends and along its lower edge.
-            let wear = s.wear * (0.12 + s.vel[1].abs() / scale * 0.0007) * (thick + scale) * dt;
+            let wear = (0.12 + s.vel[1].abs() / scale * 0.0007) * (thick + scale) * dt;
             let ends = (n as f32 * 0.25).min(10.0 * scale / cell);
             for (i, c) in s.cols.iter_mut().enumerate() {
                 let end = i.min(n - 1 - i) as f32 / ends;
@@ -1054,9 +1042,10 @@ impl World {
         let scale = self.air.scale;
         self.air.bits.retain_mut(|b| {
             b.was = b.pos;
-            // Air holds light bits back more than heavy ones.
-            b.vel[1] = sink(b.vel[1], 1100.0 * scale * dt, (170.0 + 230.0 * b.r) * scale);
-            b.vel[0] += ((self.wind.steady + self.wind.gust(b.pos[0])) * 0.8 - b.vel[0]) * (dt * 2.6).min(1.0);
+            // Air holds light powder back more than packed grains.
+            let (gain, top, held, blown) = if b.grain > 0.0 { (1500.0, 420.0 + 100.0 * b.r, 1.5, 0.3) } else { (1100.0, 170.0 + 230.0 * b.r, 2.6, 0.8) };
+            b.vel[1] = sink(b.vel[1], gain * scale * dt, top * scale);
+            b.vel[0] += ((self.wind.steady + self.wind.gust(b.pos[0])) * blown - b.vel[0]) * (dt * held).min(1.0);
             b.pos = [0, 1].map(|i| b.pos[i] + b.vel[i] * dt);
             let (x, y0, y1) = (b.pos[0], b.was[1], b.pos[1]);
             let Some(s) = under(&mut self.screens, x, y1, b.from) else {
@@ -1094,20 +1083,14 @@ impl World {
             for (end, got) in over.into_iter().enumerate() {
                 let spill = &mut p.spill[end];
                 *spill = [spill[0] + got[0], spill[1] + got[1]];
-                // A piece is thinner than the snow it breaks from: a thin layer crumbles, a deep heap comes off in chunks.
+                // Grains off a thin layer are finer than those off a deep heap.
                 let n = p.pile.len();
                 let reach = ((170.0 * scale / p.pile.cell) as usize).min(n);
                 let deep = (0..reach).map(|i| p.pile.top(if end == 0 { i } else { n - 1 - i })).fold(0.0, f32::max);
-                let [least, most] = LUMP.map(|v| v * scale * scale);
-                let size = (0.7 * deep * deep).clamp(least, most);
-                // Shoved snow hangs on until a fair piece has gathered. Less than that lets go too, after a while.
+                let r = (0.13 * deep).clamp(GRAIN[0] * scale, GRAIN[1] * scale);
+                // Shoved snow goes as soon as it makes a grain. Less than that lets go too, after a while.
                 let (shoved, gathered) = (p.pile.swept(), spill[0]);
-                let mut chance = |often: f32| self.air.rng.f() < dt * often;
-                let ready = if shoved {
-                    gathered > size || gathered > 0.4 * size && chance(10.0) || gathered > 0.0 && chance(1.5)
-                } else {
-                    gathered >= 2.0 * pinch(cfg, scale)
-                };
+                let ready = if shoved { gathered >= PI * r * r || gathered > 0.0 && self.air.rng.f() < dt * 1.5 } else { gathered >= 2.0 * pinch(cfg, scale) };
                 if !ready {
                     continue;
                 }
@@ -1119,20 +1102,15 @@ impl World {
                 let (edge, out, last) = if end == 0 { (p.rect.l + INSET, -1.0, 0) } else { (p.rect.r - INSET, 1.0, p.pile.len() - 1) };
                 let high = p.pile.top(last).max(2.0 * scale);
                 let from = Origin { skip: p.id, z: p.z, y: p.rect.t };
-                let pieces = if shoved { (vol / size).ceil().min((vol / least).floor()) as usize } else { 0 };
-                let pieces = pieces.min(SLABS_MAX - self.air.slabs.len());
-                for _ in 0..pieces {
-                    let rng = &mut self.air.rng;
-                    let at = [edge - out * rng.range(0.0, 10.0) * scale, p.rect.t - rng.range(0.0, 0.25) * deep];
-                    let vel = [p.vel[0] + speed * rng.range(0.85, 1.15), p.vel[1] * 0.5 + down + rng.range(-45.0, 40.0) * scale];
-                    self.air.lump(vol / pieces as f32, at, out, vel, from);
-                }
-                if pieces == 0 {
-                    self.air.puff(cfg, vol, from, |rng| {
-                        let at = [edge + out * rng.range(0.0, speed.abs() * dt), p.rect.t - rng.f() * high];
-                        let along = if shoved { rng.range(0.85, 1.15) } else { rng.range(0.5, 1.0) };
-                        [at, [p.vel[0] + speed * along + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + down + rng.range(0.0, 60.0) * scale]]
-                    });
+                let each = |rng: &mut Rng| {
+                    let at = [edge + out * rng.range(0.0, speed.abs() * dt), p.rect.t - rng.f() * high];
+                    let along = if shoved { rng.range(0.85, 1.15) } else { rng.range(0.5, 1.0) };
+                    [at, [p.vel[0] + speed * along + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + down + rng.range(0.0, 60.0) * scale]]
+                };
+                if shoved {
+                    self.air.grains(vol, r, from, each);
+                } else {
+                    self.air.puff(cfg, vol, from, each);
                 }
             }
         }
@@ -1194,12 +1172,16 @@ impl World {
         let (scale, px, [r, g, b_]) = (self.air.scale, pixel(cfg, self.air.scale), rgb(cfg.pile_top).map(|c| (c * 255.0) as u8));
         out.extend(self.air.bits.iter().filter(|b| s.rect.has(b.pos[0], b.pos[1])).map(|b| {
             let local = |p: [f32; 2]| [p[0] - origin[0], p[1] - origin[1]];
-            let (sprite, half, size, alpha) = if fine {
+            let (sprite, half, size, alpha) = if fine && b.grain > 0.0 {
+                // The round sprite fills 0.9 of its square.
+                (1, [b.grain / 0.9; 2], [GRID as u8; 2], 255)
+            } else if fine {
                 // Many small solid ones and a few big faint ones look like powder.
                 let big = b.r * b.r;
                 (0, [lerp(1.7, 4.2, big) * scale; 2], [GRID as u8; 2], lerp(255.0, 90.0, big) as u8)
             } else {
-                let i = CLUMPS + (b.r * BITS as f32) as usize;
+                // In pixel snow a grain is a clump like the falling ones, powder is tiny bits.
+                let i = if b.grain > 0.0 { (b.r * CLUMPS as f32) as usize } else { CLUMPS + (b.r * BITS as f32) as usize };
                 let c = &self.air.sprites[i];
                 (i as u8, [(c.w + 2) as f32 * px / 2.0, (c.h + 2) as f32 * px / 2.0], [c.w as u8 + 2, c.h as u8 + 2], 255)
             };
@@ -1235,7 +1217,6 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::PI;
 
     const SCREEN: Rect = Rect { l: 0.0, t: 0.0, r: 1200.0, b: 800.0 };
 
@@ -1576,7 +1557,7 @@ mod tests {
                 run(&mut w, &cfg, &mut wins, 40.0);
                 w.screens[0].flakes.clear();
                 let calm = Settings { snowing: 0.0, ..cfg };
-                let (below, mut wall, mut far, mut gap, mut most, mut lumps) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX, 0, 0);
+                let (below, mut wall, mut far, mut gap, mut most, mut grains) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX, 0, 0);
                 // The cursor is there already, as a real one would be, not arriving out of nowhere.
                 w.cursor = Some([500.0, 290.0]);
                 for k in 0..45 {
@@ -1589,10 +1570,8 @@ mod tests {
                     // How far beyond the pile's own end the nearest of it is
                     let past = |x: f32| if end == 0.0 { 300.0 + INSET - x } else { x - (700.0 - INSET) };
                     gap = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(gap, |gap, b| gap.min(past(b.pos[0])));
-                    let inner = |s: &Slab| if end == 0.0 { s.pos[0] + s.cols.len() as f32 * CELL } else { s.pos[0] };
-                    gap = w.air.slabs.iter().filter(|s| s.from.skip == 1).fold(gap, |gap, s| gap.min(past(inner(s))));
                     most = most.max(w.air.bits.iter().filter(|b| b.from.skip == 1).count());
-                    lumps = lumps.max(w.air.slabs.iter().filter(|s| s.from.skip == 1).count());
+                    grains = grains.max(w.air.bits.iter().filter(|b| b.from.skip == 1 && b.grain > 0.0).count());
                 }
                 let face = w.piles[0].pile.at(end);
                 run(&mut w, &calm, &mut wins, 5.0);
@@ -1601,10 +1580,10 @@ mod tests {
                 assert!(far < 0.7 * speed, "pixels {pixels}, to {to}: snow got {far} px from the window, farther than that push can fling it");
                 assert!(gap < 2.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
                 assert!(face < 1.0, "pixels {pixels}, to {to}: {face} px was left standing at the very end, like a little wall");
-                assert!(most < 100, "pixels {pixels}, to {to}: {most} bits of snow were coming down at once");
+                assert!(most < 150, "pixels {pixels}, to {to}: {most} bits of snow were coming down at once");
                 assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
-                // Asked for by the user: it must look natural. As specks alone, the heap seems to melt where it stands.
-                assert!(lumps >= 2, "pixels {pixels}, to {to}: {lumps} lumps of snow came off");
+                // Asked for by the user: it must look natural. As faint powder alone, the heap seems to melt where it stands.
+                assert!(grains >= 2, "pixels {pixels}, to {to}: {grains} grains of snow came off");
             }
         }
     }
@@ -1755,29 +1734,37 @@ mod tests {
         }
     }
 
-    /// Asked for by the user: what falls off must match what comes off. Little snow goes over as specks, a deep heap in chunks.
+    /// Asked for by the user: what falls off must match what comes off, small and neat. Grains hold as much as came off, and are a little bigger off a deep heap.
     #[test]
     fn what_falls_off_a_window_matches_the_snow_that_is_there() {
-        // The biggest piece, and all that left the window, when the cursor pushes a layer `deep` px thick off its end
+        // The biggest grain, the snow in all the grains, and all that left the window, when the cursor pushes a layer `deep` px thick off its end
         let push = |deep: f32| {
             let cfg = Settings { amount: 2000.0, speed: 300.0, build: 400.0, max_window: deep, front: 0.0, behind: 0.0, ..quiet() };
             let (mut w, mut wins) = (world(&cfg), [win(1, 300.0, 300.0, 700.0, 600.0)]);
             run(&mut w, &cfg, &mut wins, 40.0);
             w.screens[0].flakes.clear();
             let calm = Settings { snowing: 0.0, ..cfg };
-            let (before, mut biggest) = (w.piles[0].pile.volume(), 0.0f32);
+            let (before, mut biggest, mut seen, mut held) = (w.piles[0].pile.volume(), 0.0f32, vec![], 0.0f32);
             w.cursor = Some([640.0, 296.0]);
             for k in 0..45 {
                 let hand = |t: f32| [(640.0 + 115.0 * (k as f32 * TICK + t)).min(720.0), 296.0];
                 w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
-                let sizes = w.air.slabs.iter().map(|s| s.cols.iter().map(|c| c[1] - c[0]).sum::<f32>() * CELL);
-                biggest = sizes.fold(biggest, f32::max);
+                for b in w.air.bits.iter().filter(|b| b.grain > 0.0) {
+                    biggest = biggest.max(b.grain);
+                    if !seen.contains(&b.r.to_bits()) {
+                        seen.push(b.r.to_bits());
+                        held += PI * b.grain * b.grain;
+                    }
+                }
+                assert!(w.air.slabs.is_empty(), "no ragged pieces of pile");
             }
-            (biggest, before - w.piles[0].pile.volume())
+            (biggest, held, before - w.piles[0].pile.volume())
         };
-        let [(small, little), (big, much)] = [6.0, 40.0].map(push);
-        assert!(little > 50.0 && small < 120.0, "off a thin layer came {little} square px, the biggest piece of it {small}");
-        assert!(much > 400.0 && big > 250.0, "off a deep one came {much} square px, the biggest piece of it {big}");
+        for (deep, sizes) in [(6.0, 2.0..2.5), (40.0, 3.0..3.8)] {
+            let (biggest, held, off) = push(deep);
+            assert!(sizes.contains(&biggest), "off a layer {deep} px deep the biggest grain was {biggest} px");
+            assert!(off > 50.0 && held > 0.6 * off && held < 1.4 * off, "off a layer {deep} px deep came {off} square px, the grains held {held}");
+        }
     }
 
     /// Asked for by the user: what falls off must move as fast as the cursor that pushed it off.
@@ -1800,7 +1787,7 @@ mod tests {
                     [from[0] + speed * t, from[1] + down * t]
                 };
                 w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
-                for s in &w.air.slabs {
+                for s in w.air.bits.iter().filter(|b| b.grain > 0.0 && b.from.skip == 1) {
                     if !seen.contains(&s.r.to_bits()) {
                         seen.push(s.r.to_bits());
                         vel.push(s.vel);
