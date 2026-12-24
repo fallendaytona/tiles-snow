@@ -143,7 +143,7 @@ settings! {
         maximized, "If Maximized", Choice(&["Light Snow", "Full Snow", "Hide"]), 0, "What happens on a screen where a window is maximized.";
         fullscreen, "Pause in Games", Toggle, 1, "Hides the snow while a game or video fills the screen.";
         capture, "Hide on Share", Toggle, 0, "Keeps the snow out of screen sharing, screenshots and recordings. You still see it.";
-        menu_size, "Menu Size", Choice(&["Auto", "1x", "2x", "3x"]), 0, "How big this menu is. Auto follows the scaling set in Windows.";
+        menu_scale, "Menu Size", Slider(60.0, 300.0, 5.0, "%"), 100, "How big this menu is. Dragging its sides or bottom sets this too. 100% follows Windows scaling.";
     }
 }
 

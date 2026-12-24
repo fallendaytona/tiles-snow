@@ -1,7 +1,7 @@
 //! The menu: a book of snow spells, drawn pixel by pixel. This file knows what is where and what it does; art.rs knows how it looks.
 //! It only draws into memory, so tests can press every button.
 
-use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAGE, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, W};
+use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAGE, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W};
 use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index};
 use crate::sprites::{Rng, lerp};
 use std::{
@@ -11,6 +11,26 @@ use std::{
 
 /// Everything above this line that is no button drags the window.
 const TITLE: i32 = 56;
+/// How close to a side or the bottom, in screen px, a drag resizes the menu, and how close to a lower corner.
+const EDGE: i32 = 8;
+const CORNER: i32 = 22;
+
+/// What dragging from `x`, `y` resizes in a window of `w` by `h` screen px: -1 the left side or 1 the right one,
+/// and whether the bottom. None elsewhere, and on the title bar, which moves the window instead.
+pub fn grip(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, bool)> {
+    let corner = y >= h - CORNER && (x < CORNER || x >= w - CORNER);
+    let side = if x < EDGE || corner && x < CORNER { -1 } else if x >= w - EDGE || corner { 1 } else { 0 };
+    let bottom = y >= h - EDGE || corner;
+    (y * W >= TITLE * w && (side != 0 || bottom)).then_some((side, bottom))
+}
+
+/// The zoom of the menu after what `grip` names has been dragged `dx`, `dy` screen px. It was `zoom` before.
+/// The menu keeps its shape, so at a corner the way that was dragged further decides.
+pub fn dragged(zoom: f32, (side, bottom): (i32, bool), dx: i32, dy: i32) -> f32 {
+    let wider = (side * dx) as f32 / W as f32;
+    let higher = if bottom { dy as f32 / H as f32 } else { 0.0 };
+    zoom + if side == 0 || bottom && higher.abs() > wider.abs() { higher } else { wider }
+}
 pub const SLOTS: usize = 5;
 
 /// Where the names of the settings start, and where the page ends
@@ -968,6 +988,32 @@ mod tests {
                 }
                 Kind::Choice(names) => names.iter().for_each(|n| assert!(ink.bold.wide(n) < BAR - 60, "{n} is too long")),
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_is_resized_by_its_sides_and_bottom() {
+        assert_eq!(grip(450, 300, 900, 600), None);
+        assert_eq!([grip(2, 300, 900, 600), grip(897, 300, 900, 600), grip(450, 597, 900, 600)], [Some((-1, false)), Some((1, false)), Some((0, true))]);
+        assert_eq!([grip(10, 585, 900, 600), grip(885, 585, 900, 600)], [Some((-1, true)), Some((1, true))]);
+        assert_eq!(grip(897, 20, 900, 600), None, "the title bar moves the window");
+        assert_eq!(dragged(1.0, (1, false), 90, 500), 1.1);
+        assert_eq!(dragged(1.0, (-1, false), 90, 0), 0.9);
+        assert_eq!(dragged(1.0, (0, true), 500, 120), 1.2);
+        assert_eq!(dragged(1.0, (1, true), 10, 120), 1.2);
+        assert_eq!(dragged(1.0, (-1, true), -180, 6), 1.2);
+        // Nothing to click lies where a drag would resize, not even in the smallest menu.
+        let mut p = panel();
+        for t in 0..TABS.len() {
+            p.tab = t;
+            for s in p.spots() {
+                for zoom in [0.6, 1.0, 2.5] {
+                    let at = |v: i32| (v as f32 * zoom) as i32;
+                    for (x, y) in [(at(s.x), at(s.y + s.h) - 1), (at(s.x + s.w) - 1, at(s.y + s.h) - 1), (at(s.x), at(s.y)), (at(s.x + s.w) - 1, at(s.y))] {
+                        assert_eq!(grip(x, y, at(W), at(H)), None, "{:?} at {zoom}", s.item);
+                    }
+                }
             }
         }
     }

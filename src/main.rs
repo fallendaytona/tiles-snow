@@ -46,7 +46,13 @@ struct App {
     hwnd: HWND,
     panel: Panel,
     /// Screen pixels per menu pixel
-    zoom: i32,
+    zoom: f32,
+    /// The menu at a size that is no whole multiple of its own
+    resized: Vec<u32>,
+    /// A side or corner is being dragged: what, where the cursor and the window were then, and the zoom
+    drag: Option<((i32, bool), POINT, RECT, f32)>,
+    /// The size was changed with the mouse button down and follows when it is up
+    due: bool,
     wheel: f32,
     icon: HICON,
     /// When the readout was last worked out, the frames drawn by then and the processor time used
@@ -68,13 +74,18 @@ impl App {
         let new = &self.panel.cfg;
         let mut live = SHARED.cfg.lock().unwrap();
         if *live != *new {
-            let resized = live.menu_size != new.menu_size;
+            let resized = live.menu_scale != new.menu_scale;
             *live = new.clone();
             drop(live);
             SHARED.version.fetch_add(1, Relaxed);
             unsafe { SetTimer(self.hwnd, SAVE, 800, None) };
             if resized {
-                self.zoom = self.place(false);
+                // Not under a cursor that holds the slider: it would run away from it.
+                if unsafe { GetCapture() } == self.hwnd {
+                    self.due = true;
+                } else {
+                    self.zoom = self.place(false);
+                }
             }
         }
         SHARED.paused.store(!self.panel.shown, Relaxed);
@@ -94,30 +105,53 @@ impl App {
     }
 
     /// Sizes the menu for its monitor. `fresh` puts it in the middle of the one with the cursor.
-    fn place(&self, fresh: bool) -> i32 {
+    fn place(&self, fresh: bool) -> f32 {
         unsafe {
             let (mut at, mut r) = (POINT::default(), RECT::default());
             _ = GetCursorPos(&mut at);
             _ = GetWindowRect(self.hwnd, &mut r);
             let monitor = if fresh { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) } else { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            _ = GetMonitorInfoW(monitor, &mut info);
-            let (mut dpi, mut _y) = (96, 96);
-            _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
-            let work = info.rcWork;
-            let fits = ((work.right - work.left) / W).min((work.bottom - work.top) / H);
-            // Whole steps only, so that every pixel of the menu stays sharp
-            let zoom = match self.panel.cfg.menu_size as i32 {
-                0 => (dpi as f32 / 96.0).round() as i32,
-                n => n,
-            };
-            let zoom = zoom.clamp(1, fits.max(1));
-            let (w, h) = (W * zoom, H * zoom);
+            let (work, scale, fits) = room(monitor);
+            let (w, h) = size((self.panel.cfg.menu_scale / 100.0 * scale).min(fits));
             let (x, y) = if fresh { ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2) } else { (r.left, r.top) };
             let (x, y) = (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top));
             _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            zoom
+            w as f32 / W as f32
         }
+    }
+
+    /// Takes hold of a side or corner, if the cursor is on one. `at` is its place in the window.
+    fn take_hold(&mut self, at: (i32, i32)) -> bool {
+        let (w, h) = size(self.zoom);
+        let Some(grip) = panel::grip(at.0, at.1, w, h) else { return false };
+        let (mut from, mut r) = (POINT::default(), RECT::default());
+        unsafe {
+            _ = GetCursorPos(&mut from);
+            _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        self.drag = Some((grip, from, r, self.zoom));
+        true
+    }
+
+    /// Sizes the menu after the cursor, if a side or corner is being dragged.
+    fn pull(&mut self) -> bool {
+        let Some((grip, from, start, was)) = self.drag else { return false };
+        unsafe {
+            let mut at = POINT::default();
+            _ = GetCursorPos(&mut at);
+            let (_, scale, fits) = room(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST));
+            let zoom = panel::dragged(was, grip, at.x - from.x, at.y - from.y).min(fits);
+            // The setting holds the size in whole percent and keeps it within its limits.
+            let key = settings::index("menu_scale").unwrap();
+            self.panel.cfg.set(key, (zoom / scale * 100.0).round());
+            let (w, h) = size((self.panel.cfg.menu_scale / 100.0 * scale).min(fits));
+            // The side across from the dragged one stays where it is.
+            let x = if grip.0 < 0 { start.right - w } else { start.left };
+            _ = SetWindowPos(self.hwnd, None, x, start.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            self.zoom = w as f32 / W as f32;
+            _ = InvalidateRect(self.hwnd, None, false);
+        }
+        true
     }
 
     fn readout(&mut self) {
@@ -195,6 +229,24 @@ fn set_autostart(on: bool) -> io::Result<()> {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME) }
     };
     if done.is_ok() { Ok(()) } else { Err(io::Error::from_raw_os_error(done.0 as i32)) }
+}
+
+/// The free part of a monitor, its scaling, and the biggest zoom at which the menu fits there.
+fn room(monitor: HMONITOR) -> (RECT, f32, f32) {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (mut dpi, mut _y) = (96, 96);
+    unsafe {
+        _ = GetMonitorInfoW(monitor, &mut info);
+        _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
+    }
+    let work = info.rcWork;
+    let fits = ((work.right - work.left) as f32 / W as f32).min((work.bottom - work.top) as f32 / H as f32);
+    (work, dpi as f32 / 96.0, fits)
+}
+
+/// The size of the window at a zoom, in screen px
+fn size(zoom: f32) -> (i32, i32) {
+    ((W as f32 * zoom).round() as i32, (H as f32 * zoom).round() as i32)
 }
 
 fn open_menu(h: HWND) {
@@ -278,7 +330,7 @@ fn tray_menu(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let (lx, ly) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
     // Menu pixels, from window or screen pixels
-    let spot = |a: &App, x: i32, y: i32| (x as f32 / a.zoom as f32, y as f32 / a.zoom as f32);
+    let spot = |a: &App, x: i32, y: i32| (x as f32 / a.zoom, y as f32 / a.zoom);
     let inside = || {
         let mut p = POINT { x: lx, y: ly };
         _ = ScreenToClient(h, &mut p);
@@ -290,11 +342,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
             app(|a| {
+                let (w, h) = size(a.zoom);
+                let picture = a.panel.draw();
+                // Windows repeats pixels well. Between whole multiples that would make some wider than others.
+                let (pixels, wide, high) = if a.zoom.fract() == 0.0 {
+                    (picture, W, H)
+                } else {
+                    art::resize(picture, w as usize, h as usize, &mut a.resized);
+                    (&a.resized[..], w, h)
+                };
                 // A negative height means the first row is the top one.
-                let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: W, biHeight: -H, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: wide, biHeight: -high, biPlanes: 1, biBitCount: 32, ..Default::default() };
                 let info = BITMAPINFO { bmiHeader: head, ..Default::default() };
                 SetStretchBltMode(dc, COLORONCOLOR);
-                StretchDIBits(dc, 0, 0, W * a.zoom, H * a.zoom, 0, 0, W, H, Some(a.panel.draw().as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
+                StretchDIBits(dc, 0, 0, w, h, 0, 0, wide, high, Some(pixels.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
             });
             _ = EndPaint(h, &ps);
         }
@@ -309,7 +370,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let bar = bar.unwrap_or(false);
             return LRESULT(if bar { HTCAPTION } else { HTCLIENT } as isize);
         }
+        WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => {
+            let mut at = POINT::default();
+            _ = GetCursorPos(&mut at);
+            _ = ScreenToClient(h, &mut at);
+            let grip = app(|a| {
+                let (w, high) = size(a.zoom);
+                panel::grip(at.x, at.y, w, high)
+            });
+            let Some(grip) = grip.flatten() else { return DefWindowProcW(h, msg, w, l) };
+            let shape = match grip {
+                (0, _) => IDC_SIZENS,
+                (_, false) => IDC_SIZEWE,
+                (1, true) => IDC_SIZENWSE,
+                _ => IDC_SIZENESW,
+            };
+            SetCursor(LoadCursorW(None, shape).unwrap_or_default());
+            return LRESULT(1);
+        }
         WM_MOUSEMOVE => {
+            if app(App::pull) == Some(true) {
+                // Painted at once, or the growing window shows stale edges. Outside `app`, as painting needs it.
+                _ = UpdateWindow(h);
+                return LRESULT(0);
+            }
             let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             _ = TrackMouseEvent(&mut track);
             app(|a| {
@@ -325,6 +409,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             SetCapture(h);
+            if app(|a| a.take_hold((lx, ly))) == Some(true) {
+                return LRESULT(0);
+            }
             let act = app(|a| {
                 let (x, y) = spot(a, lx, ly);
                 a.panel.press(x, y)
@@ -333,8 +420,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_LBUTTONUP => _ = ReleaseCapture(),
         WM_CAPTURECHANGED => {
-            app(|a| a.panel.release());
-            _ = InvalidateRect(h, None, false);
+            app(|a| {
+                a.panel.release();
+                a.drag = None;
+                if std::mem::take(&mut a.due) {
+                    a.zoom = a.place(false);
+                }
+                a.publish();
+            });
         }
         WM_RBUTTONDOWN => {
             app(|a| {
@@ -399,7 +492,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_CLOSE => {
             _ = KillTimer(h, READOUT);
             _ = ShowWindow(h, SW_HIDE);
-            app(|a| a.panel.rest());
+            app(|a| {
+                a.panel.rest();
+                a.resized = Vec::new();
+            });
             SetTimer(h, SLIM, 1000, None);
         }
         OPEN => open_menu(h),
@@ -474,7 +570,7 @@ fn main() -> Result<()> {
         };
         RegisterClassExW(&class);
         let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, W, H, None, None, me, None)?;
-        let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
+        let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1.0, resized: Vec::new(), drag: None, due: false, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
         new.tray(NIM_ADD);
         APP.set(Some(new));
         _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);

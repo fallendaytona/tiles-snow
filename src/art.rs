@@ -1,4 +1,5 @@
-//! What the menu is made of: letters, metal, gems, and the book it all lies on. Every pixel is drawn here, none is smoothed.
+//! What the menu is made of: letters, metal, gems, and the book it all lies on. Every pixel is drawn here, none is smoothed;
+//! `resize` only blends where a px of the screen falls on two of them.
 
 use crate::sprites::{Rng, lerp};
 use std::array::from_fn;
@@ -158,6 +159,48 @@ fn blend(colors: &[u32], t: f32, x: i32, y: i32) -> u32 {
 }
 
 /// The picture the menu is drawn into: `W` x `H` pixels of 0x00RRGGBB.
+/// For each of `to` px in a row: the first of the `from` px it covers, and the shares of that one and the next
+/// two in 256ths. Good for any `to` of more than half of `from`.
+fn shares(from: usize, to: usize) -> Vec<(usize, [u32; 3])> {
+    (0..to)
+        .map(|x| {
+            // Counted in `to`ths of a px of the picture, this px reaches from a to b.
+            let (a, b) = (x * from, (x + 1) * from);
+            let first = a / to;
+            let before = |i: usize| ((i * to).clamp(a, b) - a) * 256 / from;
+            (first, [0, 1, 2].map(|k| (before(first + k + 1) - before(first + k)) as u32))
+        })
+        .collect()
+}
+
+/// The menu at another size, `w` by `h` px. Each px is the average of the part of the picture that it stands for,
+/// so the menu's own pixels stay sharp and all alike at any size.
+pub fn resize(picture: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
+    let (across, down) = (shares(W as usize, w), shares(H as usize, h));
+    out.clear();
+    out.reserve(w * h);
+    for &(top, high) in &down {
+        for &(left, wide) in &across {
+            let at = top * W as usize + left;
+            // Most px lie inside one px of the picture.
+            if wide[0] == 256 && high[0] == 256 {
+                out.push(picture[at]);
+                continue;
+            }
+            let mut sum = [32768u32; 3];
+            for (y, &b) in high.iter().enumerate().filter(|s| *s.1 > 0) {
+                for (x, &a) in wide.iter().enumerate().filter(|s| *s.1 > 0) {
+                    let color = picture[at + y * W as usize + x];
+                    for (c, sum) in sum.iter_mut().enumerate() {
+                        *sum += (color >> (8 * c) & 0xFF) * a * b;
+                    }
+                }
+            }
+            out.push(sum[0] >> 16 | sum[1] >> 16 << 8 | sum[2] >> 16 << 16);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Canvas(pub Vec<u32>);
 
@@ -644,6 +687,25 @@ pub fn icons() -> [Shape; 9] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resized_menu_keeps_its_colors_and_covers_all_of_the_picture() {
+        let (w, h) = (W as usize, H as usize);
+        // Every px of the picture tells its own place.
+        let picture: Vec<u32> = (0..w * h).map(|i| i as u32).collect();
+        let mut out = vec![];
+        resize(&picture, w * 2, h * 2, &mut out);
+        assert!((0..out.len()).all(|i| out[i] == picture[i / (w * 2) / 2 * w + i % (w * 2) / 2]), "twice the size must repeat each px");
+        // Black and white stripes, one px wide: whatever the size, half of it stays white and grays appear only between.
+        let stripes: Vec<u32> = (0..w * h).map(|i| if i % 2 == 0 { 0xFFFFFF } else { 0 }).collect();
+        for (to_w, to_h) in [(540, 360), (901, 601), (1350, 900), (2560, 1707)] {
+            resize(&stripes, to_w, to_h, &mut out);
+            let light = out.iter().map(|c| (c & 0xFF) as f64 / 255.0).sum::<f64>() / out.len() as f64;
+            assert!(out.len() == to_w * to_h && (light - 0.5).abs() < 0.01, "{light} at {to_w}");
+            resize(&vec![0x3E2614; w * h], to_w, to_h, &mut out);
+            assert!(out.iter().all(|&c| c == 0x3E2614), "a plain color changed at {to_w}");
+        }
+    }
 
     #[test]
     fn letters_have_shapes_and_widths() {
