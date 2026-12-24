@@ -662,7 +662,8 @@ fn main() -> Result<()> {
         }
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        if let Some(base) = std::env::var_os("APPDATA") {
+        // Not as a Store app: Windows would move the folder into storage that is deleted on uninstall.
+        if !packaged() && let Some(base) = std::env::var_os("APPDATA") {
             settings::adopt(base.as_ref());
         }
         if !packaged() && let Some(allowed) = entry(OLD) && (!allowed || set_autostart(true).is_ok()) {
