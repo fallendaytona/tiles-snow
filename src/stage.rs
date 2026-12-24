@@ -2,15 +2,38 @@
 
 use crate::audio::Ears;
 use crate::desktop::{self, Desktop, Monitor};
-use crate::gfx::{Frame, Gfx, MAX_PILES, MAX_WINS, Overlay};
+use crate::gfx::{self, Gfx, Overlay, Result};
 use crate::settings::Settings;
 use crate::snow::{INSET, Music, Rect, TICK, World, on};
 use crate::sprites::{rgb, snap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
-use windows::core::{PCWSTR, Result, w};
+
+pub const MAX_WINS: usize = 64;
+/// Piles on windows and at the bottom, and pieces of them in the air
+pub const MAX_PILES: usize = 480;
+
+/// Matches `cbuffer Frame` in shaders.hlsl and `struct Frame` in mac/shaders.metal.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub to_ndc: [f32; 2],
+    pub glide: f32,
+    pub fine: f32,
+    pub cell: f32,
+    pub px: f32,
+    pub win_count: u32,
+    pub pixels: u32,
+    pub shade: f32,
+    pub fade: f32,
+    pub unused: [f32; 2],
+    pub top_color: [f32; 4],
+    pub deep_color: [f32; 4],
+    pub win: [[f32; 4]; MAX_WINS],
+    pub pile: [[f32; 4]; MAX_PILES],
+    pub span: [[u32; 4]; MAX_PILES],
+}
 
 /// What the menu and the snow thread tell each other.
 #[derive(Default)]
@@ -34,22 +57,7 @@ pub struct Shared {
 
 pub static SHARED: LazyLock<Shared> = LazyLock::new(Shared::default);
 
-const CLASS: PCWSTR = w!("SnowWindowOverlay");
-
-unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST { LRESULT(HTTRANSPARENT as isize) } else { unsafe { DefWindowProcW(h, msg, w, l) } }
-}
-
 pub fn run() {
-    unsafe {
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(overlay_proc),
-            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-    }
     let cfg = SHARED.cfg.lock().unwrap().clone();
     let mut world = World::new(&cfg, SHARED.seed.load(Relaxed) as u64, desktop::scale());
     while !SHARED.quit.load(Relaxed) {
@@ -81,12 +89,6 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
     SHARED.layout.store(true, Relaxed);
 
     loop {
-        unsafe {
-            let mut m = MSG::default();
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                DispatchMessageW(&m);
-            }
-        }
         if SHARED.quit.load(Relaxed) {
             return Ok(());
         }
@@ -121,10 +123,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             let floor = |m: &Monitor| if on(cfg.floor) { m.area.b } else { m.work.b };
             overlays.clear();
             for m in &monitors {
-                let o = gfx.overlay(CLASS, Rect { b: floor(m), ..m.area })?;
-                // Fails on Windows versions from before 2020, where the snow simply stays visible in captures.
-                _ = unsafe { SetWindowDisplayAffinity(o.hwnd, if on(cfg.capture) { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
-                overlays.push(o);
+                overlays.push(gfx.overlay(Rect { b: floor(m), ..m.area }, on(cfg.capture))?);
             }
             world.set_screens(&monitors.iter().map(|m| (m.area, floor(m))).collect::<Vec<_>>());
             world.screens.iter_mut().for_each(|s| s.hidden = true);
@@ -139,7 +138,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
         if off && world.screens.iter().all(|s| s.hidden) {
             ears = None;
             last = now;
-            unsafe { MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            gfx::wait(&[], 250)?;
             continue;
         }
         let (moved, stale) = followed.take().unwrap_or_else(|| desk.follow());
@@ -160,9 +159,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
                 (s.wins, s.covered) = (v.wins, v.covered);
                 if hide != s.hidden || stale && !hide {
                     s.hidden = hide;
-                    // Hidden windows cost the compositor nothing, so games get the screen to themselves.
-                    let how = if hide { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
-                    _ = unsafe { SetWindowPos(o.hwnd, HWND_TOPMOST, 0, 0, 0, 0, how | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+                    o.show(!hide);
                 }
             }
             if stale {
@@ -177,15 +174,9 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             ears = Ears::new().ok();
         }
         let wanted: Vec<usize> = (0..overlays.len()).filter(|&i| due[i] && !world.screens[i].hidden).collect();
-        let ready: Vec<HANDLE> = wanted.iter().map(|&i| overlays[i].ready).collect();
         let next = if played < steps { played as f32 / steps as f32 * TICK } else { TICK };
         let ms = if !seen { 250 } else { ((next - last.elapsed().as_secs_f32()).max(0.0) * 1000.0) as u32 + 1 };
-        // Windows takes 63 at most. The limit also spares the program a panic message that names a folder of the PC it was built on.
-        let woke = unsafe { MsgWaitForMultipleObjectsEx(Some(&ready[..ready.len().min(63)]), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
-        if woke == WAIT_FAILED {
-            // Never expected, but without this the loop would run at full speed.
-            return Err(windows::core::Error::from_win32());
-        }
+        let woke = gfx::wait(&wanted.iter().map(|&i| &overlays[i]).collect::<Vec<_>>(), ms)?;
         // Worked out after the wait, so a frame never has to show a moment the physics has not reached.
         let mut late = last.elapsed().as_secs_f32();
         if !seen || late > 0.25 {
@@ -195,9 +186,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             continue;
         }
         loop {
-            let mut cursor = POINT::default();
-            _ = unsafe { GetCursorPos(&mut cursor) };
-            let cursor = [cursor.x as f32, cursor.y as f32];
+            let cursor = desktop::cursor();
             let part = TICK / steps as f32;
             if played == steps {
                 if late < TICK {
@@ -226,7 +215,7 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
                 *d |= world.busy(i) || world.melted();
             }
         }
-        let Some(&i) = wanted.get((woke.0 - WAIT_OBJECT_0.0) as usize) else { continue };
+        let Some(i) = woke.map(|n| wanted[n]) else { continue };
         if gfx.hold(&mut overlays[i])? {
             continue;
         }
@@ -302,6 +291,7 @@ fn compose(world: &World, desk: &Desktop, cfg: &Settings, i: usize, glide: [f32;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::art::save;
     use crate::settings::PRESETS;
     use crate::snow::Win;
     use std::f32::consts::{PI, TAU};
@@ -383,7 +373,7 @@ mod tests {
             for _ in 0..(150.0 / TICK) as usize {
                 world.whole(&cfg, &mut desk.wins, &|_| true, &|_| [-900.0; 2], Music::default());
             }
-            Gfx::save(name, 1920, &shoot(&mut gfx, &mut world, &desk, &cfg));
+            save(name, 1920, &shoot(&mut gfx, &mut world, &desk, &cfg));
         }
     }
 
@@ -464,7 +454,7 @@ mod tests {
                             }
                         }
                         println!("{name:8} {look:9} spike {spike:5.1} px, roughness {:.2}, most in one step {:.1} px", rough.iter().sum::<f32>() / rough.len() as f32, jump / 4.0);
-                        Gfx::save(&format!("{name}-{look}"), 1000, &strip);
+                        save(&format!("{name}-{look}"), 1000, &strip);
                     }
                 });
             }

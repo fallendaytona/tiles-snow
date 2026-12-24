@@ -2,7 +2,7 @@
 //! It only draws into memory, so tests can press every button.
 
 use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W, page_box};
-use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, index, path};
+use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, here, index, path};
 use crate::sprites::{Rng, lerp};
 use std::{
     io,
@@ -32,7 +32,7 @@ const TABS: [(&str, Option<Page>, &str); 9] = [
     ("Piles", Some(Page::Piles), "How snow settles on windows and at the bottom of the screen."),
     ("Mouse", Some(Page::Mouse), "How the cursor plays with the snow."),
     ("Screen", Some(Page::Screen), "Where it snows, how smoothly, and when it gets out of the way."),
-    ("System", None, "Starting with Windows, cleaning up and quitting."),
+    ("System", None, here!("Starting with Windows, cleaning up and quitting.", "Starting at login, cleaning up and quitting.")),
 ];
 const IDLE: &str = "Does nothing while pixel snow falls straight. Turn off Fall Straight in the 8-Bit chapter.";
 const HELP: &str = "Point at anything to learn what it does. Type a number for an exact value. Right-click resets.";
@@ -165,10 +165,10 @@ impl Panel {
         Panel::new(cfg, std::array::from_fn(|i| Settings::load(&slot(i))))
     }
 
-    /// Tells the user in the help area what went wrong. Windows words it in the user's language, but the menu can only write English letters.
+    /// Tells the user in the help area what went wrong. The system words it in the user's language, but the menu can only write English letters.
     pub fn fail(&mut self, what: &str, e: io::Error) {
         let why = e.to_string();
-        let code = e.raw_os_error().map_or(String::new(), |n| format!(" (Windows error {n})"));
+        let code = e.raw_os_error().map_or(String::new(), |n| format!(" ({} error {n})", here!("Windows", "macOS")));
         self.note = Some(if why.is_ascii() { format!("{what}: {why}") } else { format!("{what}: {}{code}", e.kind()) });
     }
 
@@ -543,8 +543,8 @@ impl Panel {
     fn about(&self, item: Item) -> &'static str {
         match item {
             Tab(i) => TABS[i].2,
-            Close => "Closes this menu. It keeps snowing; the menu is next to the clock.",
-            Minimize => "Puts this menu away on the taskbar.",
+            Close => here!("Closes this menu. It keeps snowing; the menu is next to the clock.", "Closes this menu. It keeps snowing; the menu is in the menu bar."),
+            Minimize => here!("Puts this menu away on the taskbar.", "Puts this menu away in the Dock."),
             Maximize => "Fills the screen with this menu, or gives it back its size.",
             Set(i) if self.idle(i) => IDLE,
             Set(i) | Channel(i, _) => DEFS[i].help,
@@ -555,7 +555,7 @@ impl Panel {
             Delete(_) if self.asking(item) => "This saved look will be gone for good. Press again to delete it.",
             Delete(_) => "Throws this saved look away. It asks first.",
             NewShapes => "Grows a new set of random clumps.",
-            Autostart => "Starts the snow, without this menu, when you sign in to Windows.",
+            Autostart => here!("Starts the snow, without this menu, when you sign in to Windows.", "Starts the snow, without this menu, when you log in to your Mac."),
             Show => "Off hides all snow and uses almost nothing. The piles are still there when it comes back.",
             Clear => "Removes all snow that is lying around.",
             Reset => "Puts every setting back to how it came. Saved looks stay.",
@@ -971,7 +971,6 @@ fn summary(s: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::Gfx;
 
     fn panel() -> Panel {
         Panel::new(Settings::default(), Default::default())
@@ -1161,7 +1160,7 @@ mod tests {
             p.point(x[0] as f32, (x[1] + 2 * ROW) as f32);
             let shoot = |p: &mut Panel, name: String| {
                 let all: Vec<u8> = p.draw().iter().flat_map(|c| (c | 0xFF00_0000).to_le_bytes()).collect();
-                Gfx::save(&name, p.size().0 as usize, &all);
+                art::save(&name, p.size().0 as usize, &all);
             };
             shoot(&mut p, format!("tab{t}"));
             match t {

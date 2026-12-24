@@ -1,8 +1,8 @@
 //! Finds the monitors and the open windows, and keeps up with windows as they move.
 
-use crate::gfx::MAX_WINS;
 use crate::settings::Settings;
 use crate::snow::{Rect, Win};
+use crate::stage::MAX_WINS;
 use std::ffi::c_void;
 use windows::Win32::{
     Foundation::*,
@@ -58,6 +58,12 @@ pub fn scale() -> f32 {
     // The main monitor always holds the point 0, 0.
     unsafe { _ = GetDpiForMonitor(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut dpi, &mut _y) };
     dpi as f32 / 96.0
+}
+
+pub fn cursor() -> [f32; 2] {
+    let mut at = POINT::default();
+    _ = unsafe { GetCursorPos(&mut at) };
+    [at.x as f32, at.y as f32]
 }
 
 /// Closed, minimized or hidden, as opposed to being on another virtual desktop.

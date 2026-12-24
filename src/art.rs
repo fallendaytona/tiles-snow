@@ -3,7 +3,12 @@
 
 use crate::sprites::{Rng, lerp};
 use std::array::from_fn;
+#[cfg(windows)]
 use windows::{Win32::Graphics::Gdi::*, core::w};
+
+#[cfg(target_os = "macos")]
+#[path = "mac/letters.rs"]
+mod letters;
 
 /// The smallest size of the menu, in menu pixels
 pub const W: i32 = 900;
@@ -26,7 +31,7 @@ pub const RUBY: [u32; 5] = [0xFFE0D0, 0xF08A78, 0xC43C3C, 0x852030, 0x3A0F1E];
 pub const NIGHT: [u32; 5] = [0x343B78, 0x282E61, 0x1E234C, 0x161A3A, 0x0E1128];
 pub const PAPER: [u32; 5] = [0xF3E8CF, 0xEADCBC, 0xDCC99F, 0xC4AA78, 0x9A7C4E];
 
-/// Letters of a Windows font in plain on-off pixels.
+/// Letters of a font that comes with the system, in plain on-off pixels.
 pub struct Font(Vec<Glyph>);
 
 struct Glyph {
@@ -38,6 +43,7 @@ struct Glyph {
 }
 
 impl Font {
+    #[cfg(windows)]
     pub fn new(size: i32, bold: bool, italic: bool) -> Font {
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -698,6 +704,20 @@ pub fn icons() -> [Shape; 9] {
             "   #####       ##",
         ]),
     ]
+}
+
+/// Saves a picture for a person to look at.
+#[cfg(test)]
+pub fn save(name: &str, width: usize, bgra: &[u8]) {
+    let folder = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
+    let (size, width, height) = (bgra.len() as i32, width as i32, (bgra.len() / 4 / width) as i32);
+    let mut file = b"BM".to_vec();
+    // A negative height means the first row is the top one.
+    for n in [54 + size, 0, 54, 40, width, -height, 32 << 16 | 1, 0, 0, 0, 0, 0, 0] {
+        file.extend(n.to_le_bytes());
+    }
+    file.extend(bgra);
+    std::fs::write(format!("{folder}/{name}.bmp"), file).unwrap();
 }
 
 #[cfg(test)]

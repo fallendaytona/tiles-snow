@@ -2,39 +2,23 @@
 
 use crate::snow::{Inst, Rect};
 use crate::sprites::{GRID, Sprite};
+use crate::stage::Frame;
 use std::{ffi::c_void, mem::size_of_val, ptr::copy_nonoverlapping, slice};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Direct3D::*, Direct3D11::*, DirectComposition::*, Dxgi::Common::*, Dxgi::*},
+        System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
     },
     core::*,
 };
+pub use windows::core::Result;
 
-pub const MAX_WINS: usize = 64;
-/// Piles on windows and at the bottom, and pieces of them in the air
-pub const MAX_PILES: usize = 480;
+const CLASS: PCWSTR = w!("SnowWindowOverlay");
 
-/// Matches `cbuffer Frame` in shaders.hlsl.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Frame {
-    pub to_ndc: [f32; 2],
-    pub glide: f32,
-    pub fine: f32,
-    pub cell: f32,
-    pub px: f32,
-    pub win_count: u32,
-    pub pixels: u32,
-    pub shade: f32,
-    pub fade: f32,
-    pub unused: [f32; 2],
-    pub top_color: [f32; 4],
-    pub deep_color: [f32; 4],
-    pub win: [[f32; 4]; MAX_WINS],
-    pub pile: [[f32; 4]; MAX_PILES],
-    pub span: [[u32; 4]; MAX_PILES],
+unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST { LRESULT(HTTRANSPARENT as isize) } else { unsafe { DefWindowProcW(h, msg, w, l) } }
 }
 
 /// A GPU buffer that is rewritten often and grows when needed.
@@ -46,10 +30,10 @@ struct Stream {
 
 /// One monitor's see-through window.
 pub struct Overlay {
-    pub hwnd: HWND,
-    pub area: Rect,
+    hwnd: HWND,
+    area: Rect,
     /// Signalled when the compositor wants the next frame
-    pub ready: HANDLE,
+    ready: HANDLE,
     swap: IDXGISwapChain2,
     view: ID3D11RenderTargetView,
     flakes: Stream,
@@ -57,6 +41,32 @@ pub struct Overlay {
     /// Refreshes for which the last picture still has to stay
     rest: u32,
     _target: IDCompositionTarget,
+}
+
+impl Overlay {
+    /// Puts it in front of everything, or takes it away. Hidden windows cost the compositor nothing, so games get the screen to themselves.
+    pub fn show(&self, on: bool) {
+        let how = if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        _ = unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, how | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+}
+
+/// Waits until one of these overlays wants its next frame, and tells which one. Gives up after `ms`, or when Windows has something to say.
+pub fn wait(overlays: &[&Overlay], ms: u32) -> Result<Option<usize>> {
+    // Windows takes 63 at most.
+    let ready: Vec<HANDLE> = overlays.iter().take(63).map(|o| o.ready).collect();
+    unsafe {
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+        let woke = MsgWaitForMultipleObjectsEx(Some(&ready), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if woke == WAIT_FAILED {
+            // Never expected, but without this the snow's loop would run at full speed.
+            return Err(Error::from_win32());
+        }
+        Ok(Some((woke.0 - WAIT_OBJECT_0.0) as usize).filter(|&i| i < ready.len()))
+    }
 }
 
 impl Drop for Overlay {
@@ -95,6 +105,9 @@ fn made<T>(f: impl FnOnce(Option<*mut Option<T>>) -> Result<()>) -> Result<T> {
 impl Gfx {
     pub fn new() -> Result<Gfx> {
         unsafe {
+            let class = WNDCLASSW { lpfnWndProc: Some(overlay_proc), hInstance: GetModuleHandleW(None).unwrap_or_default().into(), lpszClassName: CLASS, ..Default::default() };
+            // Fails from the second time on, when it is there already.
+            RegisterClassW(&class);
             let (mut dev, mut ctx) = (None, None);
             // One thread draws a few dozen triangles' worth of work: driver threads would only cost memory.
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
@@ -172,17 +185,19 @@ impl Gfx {
         }
     }
 
-    /// Puts a see-through, click-through window over `area`.
-    pub fn overlay(&self, class: PCWSTR, area: Rect) -> Result<Overlay> {
+    /// Puts a see-through, click-through window over `area`. A `secret` one is left out of screen sharing and screenshots.
+    pub fn overlay(&self, area: Rect, secret: bool) -> Result<Overlay> {
         let (w, h) = ((area.r - area.l) as i32, (area.b - area.t) as i32);
         unsafe {
             let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            let hwnd = CreateWindowExW(style, class, w!("Snow"), WS_POPUP, area.l as i32, area.t as i32, w, h, None, None, None, None)?;
+            let hwnd = CreateWindowExW(style, CLASS, w!("Snow"), WS_POPUP, area.l as i32, area.t as i32, w, h, None, None, None, None)?;
             // From here on a failure must not leave a dead window on the desktop.
             let made = self.surface(hwnd, w as u32, h as u32);
             let (swap, view, target) = made.inspect_err(|_| _ = DestroyWindow(hwnd))?;
             // Tells the taskbar this is not a full-screen app it has to get out of the way for.
             _ = SetPropW(hwnd, w!("NonRudeHWND"), HANDLE(1 as _));
+            // Fails on Windows versions from before 2020, where the snow simply stays visible in captures.
+            _ = SetWindowDisplayAffinity(hwnd, if secret { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
             Ok(Overlay { hwnd, area, ready: swap.GetFrameLatencyWaitableObject(), swap, view, flakes: Stream::default(), count: 0, rest: 0, _target: target })
         }
     }
@@ -345,20 +360,6 @@ impl Gfx {
             self.ctx.Unmap(&copy, 0);
             all
         }
-    }
-
-    /// Saves a picture for a person to look at.
-    #[cfg(test)]
-    pub fn save(name: &str, width: usize, bgra: &[u8]) {
-        let folder = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
-        let (size, width, height) = (bgra.len() as i32, width as i32, (bgra.len() / 4 / width) as i32);
-        let mut file = b"BM".to_vec();
-        // A negative height means the first row is the top one.
-        for n in [54 + size, 0, 54, 40, width, -height, 32 << 16 | 1, 0, 0, 0, 0, 0, 0] {
-            file.extend(n.to_le_bytes());
-        }
-        file.extend(bgra);
-        std::fs::write(format!("{folder}/{name}.bmp"), file).unwrap();
     }
 
     fn write<T: Copy>(&self, buffer: &ID3D11Buffer, data: &[T]) -> Result<()> {

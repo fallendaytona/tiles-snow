@@ -2,6 +2,14 @@
 
 use std::{env, fs, io, io::Write, path::PathBuf, thread, time::Duration};
 
+/// Picks what fits the system the app is built for.
+macro_rules! here {
+    ($windows:literal, $mac:literal) => {
+        if cfg!(target_os = "macos") { $mac } else { $windows }
+    };
+}
+pub(crate) use here;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Fall,
@@ -48,7 +56,7 @@ impl Def {
 }
 
 macro_rules! settings {
-    ($($page:ident { $($name:ident, $label:literal, $kind:expr, $default:expr, $help:literal;)* })*) => {
+    ($($page:ident { $($name:ident, $label:literal, $kind:expr, $default:expr, $help:expr;)* })*) => {
         #[derive(Clone, PartialEq, Debug)]
         pub struct Settings { $($(pub $name: f32,)*)* }
 
@@ -114,14 +122,14 @@ settings! {
         gust_power, "Gust Power", Slider(0.0, 800.0, 10.0, " px/s"), 260, "How hard gusts blow.";
         gust_every, "Gust Every", Slider(3.0, 120.0, 1.0, " s"), 20, "Average time between gusts.";
         gust_blow, "Blow Piles", Slider(0.0, 100.0, 5.0, "%"), 40, "How much loose snow a gust lifts off the piles.";
-        music, "Music Wind", Toggle, 1, "The wind moves to the beat of whatever this PC is playing. Nothing is recorded.";
+        music, "Music Wind", Toggle, 1, here!("The wind moves to the beat of whatever this PC is playing. Nothing is recorded.", "The wind moves to the beat of whatever this Mac is playing. Nothing is recorded.");
         music_power, "Music Power", Slider(0.0, 300.0, 5.0, "%"), 100, "How hard the beat moves the snow.";
         music_move, "On the Beat", Choice(&["Sway", "Push", "Bounce"]), 0, "Sway swaps sides, Push blows one way, Bounce makes flakes hop.";
     }
     Piles {
         pile_windows, "On Windows", Toggle, 1, "Snow piles up on top of open windows.";
         pile_ground, "At Bottom", Toggle, 1, "Snow piles up at the bottom of the screen.";
-        floor, "Bottom Is", Choice(&["Taskbar", "Screen Edge"]), 0, "Rest on the taskbar, or build from the last row of pixels and cover it.";
+        floor, "Bottom Is", Choice(&[here!("Taskbar", "Above Dock"), "Screen Edge"]), here!(0, 1), here!("Rest on the taskbar, or build from the last row of pixels and cover it.", "Build from the last row of pixels, behind the Dock, or rest on a line above it.");
         build, "Build-up", Slider(0.0, 500.0, 5.0, "%"), 35, "How quickly landed snow adds up.";
         max_window, "Window Depth", Slider(0.0, 200.0, 2.0, " px"), 26, "Deepest pile on a window.";
         max_ground, "Bottom Depth", Slider(0.0, 400.0, 2.0, " px"), 56, "Deepest pile at the bottom of the screen.";
@@ -138,12 +146,12 @@ settings! {
         mouse_sweep, "Sweep Piles", Toggle, 1, "Moving the cursor through a pile plows the snow along.";
     }
     Screen {
-        fps, "Frame Rate", Choice(&["60", "120", "Max"]), 1, "Lower is lighter on the PC. Max uses everything the monitor can show.";
+        fps, "Frame Rate", Choice(&["60", "120", "Max"]), 1, here!("Lower is lighter on the PC. Max uses everything the monitor can show.", "Lower is lighter on the Mac. Max uses everything the monitor can show.");
         monitors, "Monitors", Choice(&["All", "Main Only"]), 0, "Which screens it snows on.";
         maximized, "If Maximized", Choice(&["Light Snow", "Full Snow", "Hide"]), 0, "What happens on a screen where a window is maximized.";
         fullscreen, "Pause in Games", Toggle, 1, "Hides the snow while a game or video fills the screen.";
         capture, "Hide on Share", Toggle, 0, "Keeps the snow out of screen sharing, screenshots and recordings. You still see it.";
-        menu_zoom, "Menu Zoom", Slider(60.0, 300.0, 5.0, "%"), 100, "How big the letters and buttons of this menu are. 100% follows Windows scaling.";
+        menu_zoom, "Menu Zoom", Slider(60.0, 300.0, 5.0, "%"), 100, here!("How big the letters and buttons of this menu are. 100% follows Windows scaling.", "How big the letters and buttons of this menu are.");
     }
 }
 
@@ -233,14 +241,20 @@ impl Settings {
 
 /// Where a file of this app lies
 pub fn path(name: &str) -> PathBuf {
-    let base = env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir);
-    base.join("Snow Window").join(name).with_extension("ini")
+    let base = if cfg!(test) {
+        // Tests must never touch the user's own files.
+        Some(env::temp_dir().join("snow-window-test"))
+    } else if cfg!(target_os = "macos") {
+        env::home_dir().map(|h| h.join("Library/Application Support"))
+    } else {
+        env::var_os("APPDATA").map(PathBuf::from)
+    };
+    base.unwrap_or_else(env::temp_dir).join("Snow Window").join(name).with_extension("ini")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn text_round_trip_keeps_every_value() {
@@ -252,21 +266,24 @@ mod tests {
 
     #[test]
     fn files_keep_what_was_saved() {
-        let dir = env::temp_dir().join("snow-window-test");
-        _ = fs::remove_dir_all(&dir);
-        // The only test that reads or writes settings files, and Windows guards its variables itself.
-        unsafe { env::set_var("APPDATA", &dir) };
+        _ = fs::remove_dir_all(path("settings").parent().unwrap());
         let [a, b] = [1234.0, 55.0].map(|amount| Settings { amount, ..Default::default() });
         a.save("settings").unwrap();
         b.save("slot1").unwrap();
         assert_eq!((Settings::load("settings"), Settings::load("slot1"), Settings::load("slot2")), (Some(a), Some(b), None));
-        // Neither one letter that is not UTF-8 may cost all the others, nor a program that holds the file for a moment.
+        // One letter that is not UTF-8 must not cost all the others.
         fs::write(path("settings"), b"# gem\xFCtlich\namount = 1234\n").unwrap();
-        let held = fs::OpenOptions::new().read(true).share_mode(0).open(path("settings")).unwrap();
-        let load = thread::spawn(|| Settings::load("settings"));
-        thread::sleep(Duration::from_millis(150));
-        drop(held);
-        assert_eq!(load.join().unwrap().unwrap().amount, 1234.0);
+        assert_eq!(Settings::load("settings").unwrap().amount, 1234.0);
+        // Nor may a program that holds the file for a moment. Only Windows has such locks.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(path("settings")).unwrap();
+            let load = thread::spawn(|| Settings::load("settings"));
+            thread::sleep(Duration::from_millis(150));
+            drop(held);
+            assert_eq!(load.join().unwrap().unwrap().amount, 1234.0);
+        }
     }
 
     #[test]

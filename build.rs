@@ -1,4 +1,5 @@
-//! Compiles the shaders with the compiler that ships with Windows, so the app never has to load it, and draws the icon.
+//! For Windows: compiles the shaders with the compiler that ships with it, so the app never has to load it, and draws the icon.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::{env, ffi::c_void, fs, path::Path, ptr::null_mut, slice};
 
@@ -33,8 +34,28 @@ unsafe fn bytes<'a>(blob: *mut Blob) -> &'a [u8] {
 fn main() {
     println!("cargo:rerun-if-changed=src/shaders.hlsl");
     println!("cargo:rerun-if-changed=build.rs");
-    let source = fs::read("src/shaders.hlsl").unwrap();
+    if env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
     let out = env::var("OUT_DIR").unwrap();
+    shaders(Path::new(&out));
+    let icon = Path::new(&out).join("icon.o");
+    fs::write(&icon, resources()).unwrap();
+    println!("cargo:rustc-link-arg-bins={}", icon.display());
+}
+
+/// Other systems cannot compile them. Empty ones are enough to check the Windows code there, but not to run it.
+#[cfg(not(windows))]
+fn shaders(out: &Path) {
+    assert_ne!(env::var("PROFILE").unwrap(), "release", "the finished Windows app can only be built on Windows");
+    for name in ["flake_vs", "flake_ps", "pile_vs", "pile_ps"] {
+        fs::write(out.join(name), []).unwrap();
+    }
+}
+
+#[cfg(windows)]
+fn shaders(out: &Path) {
+    let source = fs::read("src/shaders.hlsl").unwrap();
     unsafe {
         let library = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr().cast());
         let compile = GetProcAddress(library, c"D3DCompile".as_ptr().cast());
@@ -50,12 +71,9 @@ fn main() {
             if r < 0 {
                 panic!("{}", if errors.is_null() { "shader compiler failed".into() } else { String::from_utf8_lossy(bytes(errors)) });
             }
-            fs::write(Path::new(&out).join(entry.to_str().unwrap()), bytes(code)).unwrap();
+            fs::write(out.join(entry.to_str().unwrap()), bytes(code)).unwrap();
         }
     }
-    let icon = Path::new(&out).join("icon.o");
-    fs::write(&icon, resources()).unwrap();
-    println!("cargo:rustc-link-arg-bins={}", icon.display());
 }
 
 /// A window with a cap of snow.
