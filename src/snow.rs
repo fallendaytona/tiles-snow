@@ -809,10 +809,11 @@ impl World {
                 return;
             }
             let thrown = pile.plow(&Blade { x: at[0] - left, up, size, vel }, slope, dt);
-            let high = base - pile.at(at[0] - left);
+            let (high, right) = (base - pile.at(at[0] - left), left + pile.len() as f32 * pile.cell);
             air.puff(cfg, thrown, from, |rng| {
                 let (x, along) = (rng.range(-0.9, 1.3) * size * vel[0].signum(), rng.range(0.25, 0.95));
-                [[at[0] + x, high - rng.f() * size * 0.5], [vel[0] * along, vel[1].min(0.0) * 0.5 - rng.range(0.05, 0.3) * fast.min(1800.0 * scale)]]
+                // Not past the pile's ends: there it would show up in thin air.
+                [[(at[0] + x).clamp(left, right), high - rng.f() * size * 0.5], [vel[0] * along, vel[1].min(0.0) * 0.5 - rng.range(0.05, 0.3) * fast.min(1800.0 * scale)]]
             });
         };
         plow(&mut self.air, &mut s.ground, s.rect.l, s.floor, Origin { skip: 0, z: 0, y: s.floor });
@@ -1077,9 +1078,11 @@ impl World {
                 let shoved = p.pile.swept();
                 let most = if shoved { SHOVED * scale } else { f32::MAX };
                 let speed = (push / vol).clamp(-most, most);
-                let (edge, out) = if end == 0 { (p.rect.l, -1.0) } else { (p.rect.r, 1.0) };
+                // It leaves from the pile's own end, as thick as the pile is there. Set apart from it, it would seem to come out of nowhere.
+                let (edge, out, last) = if end == 0 { (p.rect.l + INSET, -1.0, 0) } else { (p.rect.r - INSET, 1.0, p.pile.len() - 1) };
+                let high = p.pile.top(last).max(2.0 * scale);
                 self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z, y: p.rect.t }, |rng| {
-                    let at = [edge + out * rng.range(0.0, 3.0 + speed.abs() * dt), p.rect.t - rng.range(0.0, 7.0) * scale];
+                    let at = [edge + out * rng.range(0.0, speed.abs() * dt), p.rect.t - rng.f() * high];
                     [at, [p.vel[0] + speed * rng.range(0.5, 1.0) + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + rng.range(0.0, 60.0) * scale]]
                 });
             }
@@ -1524,18 +1527,22 @@ mod tests {
                 run(&mut w, &cfg, &mut wins, 40.0);
                 w.screens[0].flakes.clear();
                 let calm = Settings { snowing: 0.0, ..cfg };
-                let (below, mut wall, mut far) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32);
+                let (below, mut wall, mut far, mut gap) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX);
                 for k in 0..45 {
                     let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * speed / (to - 500.0).abs()).min(1.0), 290.0];
                     w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
                     wall = wall.max(w.piles[0].pile.at(end));
                     // What went over the end comes from the window, what the cursor throws into the air does not.
                     far = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(far, |far, b| far.max(300.0 - b.pos[0]).max(b.pos[0] - 700.0));
+                    // How far beyond the pile's own end the nearest of it is
+                    let past = |x: f32| if end == 0.0 { 300.0 + INSET - x } else { x - (700.0 - INSET) };
+                    gap = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(gap, |gap, b| gap.min(past(b.pos[0])));
                 }
                 run(&mut w, &calm, &mut wins, 5.0);
                 let fell = w.screens[0].ground.volume() - below;
                 assert!(wall < 7.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
                 assert!(far < 80.0, "pixels {pixels}, to {to}: snow jumped {far} px away from the window");
+                assert!(gap < 2.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
                 assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
             }
         }
