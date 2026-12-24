@@ -10,4 +10,4 @@ To draw the snow, it looks at these things on your PC. All of it is used in the 
 
 It saves only your settings, your saved looks and where its menu window was, in files on your PC (`%APPDATA%\Tiles Snow`, which Windows may keep inside the app's own folder for the Store version). Uninstalling the Store version removes its own folder.
 
-Questions: open an issue at <CONTACT ADDRESS>.
+Questions: contact the publisher, Fallendaytona, through the support details on the app's Microsoft Store page.
