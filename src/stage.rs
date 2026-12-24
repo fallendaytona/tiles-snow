@@ -290,7 +290,6 @@ mod tests {
     use crate::settings::PRESETS;
     use crate::snow::Win;
     use std::f32::consts::{PI, TAU};
-    use std::fs;
 
     /// Draws the snow over a made-up desktop with plain windows on it. BGRA.
     fn shoot(gfx: &mut Gfx, world: &mut World, desk: &Desktop, cfg: &Settings) -> Vec<u8> {
@@ -348,7 +347,6 @@ mod tests {
     #[test]
     #[ignore = "writes pictures"]
     fn pictures() {
-        let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
         let mut gfx = Gfx::new().unwrap();
         for (name, changes) in PRESETS {
             let cfg = Settings { gusts: 0.0, music: 0.0, ..Settings::preset(changes) };
@@ -360,7 +358,7 @@ mod tests {
             for _ in 0..(150.0 / TICK) as usize {
                 world.whole(&cfg, &mut desk.wins, &|_| true, &|_| [-900.0; 2], Music::default());
             }
-            fs::write(format!("{out}/{name}_1920x1080.bgra"), shoot(&mut gfx, &mut world, &desk, &cfg)).unwrap();
+            Gfx::save(name, 1920, &shoot(&mut gfx, &mut world, &desk, &cfg));
         }
     }
 
@@ -368,7 +366,6 @@ mod tests {
     #[test]
     #[ignore = "writes pictures"]
     fn films() {
-        let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
         type Path = fn(f32) -> [f32; 2];
         let (still, away): (Path, Path) = (|_| [0.0; 2], |_| [-900.0; 2]);
         let drag: Path = |t| [200.0 * (1.0 - (t.min(0.4) / 0.4 * PI).cos()), 0.0];
@@ -392,7 +389,7 @@ mod tests {
         let wanted = |what: &str, name: &str| std::env::var(what).is_ok_and(|v| !v.split(',').any(|v| v == name));
         std::thread::scope(|threads| {
             for (look, pixels, px_size) in looks.into_iter().filter(|l| !wanted("LOOKS", l.0)) {
-                let (scenes, out) = (&scenes, &out);
+                let scenes = &scenes;
                 threads.spawn(move || {
                     let mut gfx = Gfx::new().unwrap();
                     let cfg = Settings { pixels, px_size, amount: 320.0, build: 60.0, gusts: 0.0, wind: 0.0, music: 0.0, ..Default::default() };
@@ -442,7 +439,7 @@ mod tests {
                             }
                         }
                         println!("{name:8} {look:9} spike {spike:5.1} px, roughness {:.2}, most in one step {:.1} px", rough.iter().sum::<f32>() / rough.len() as f32, jump / 4.0);
-                        fs::write(format!("{out}/{name}-{look}_1000x{}.bgra", strip.len() / 4000), strip).unwrap();
+                        Gfx::save(&format!("{name}-{look}"), 1000, &strip);
                     }
                 });
             }

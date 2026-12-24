@@ -327,6 +327,20 @@ impl Gfx {
         }
     }
 
+    /// Saves a picture for a person to look at.
+    #[cfg(test)]
+    pub fn save(name: &str, width: usize, bgra: &[u8]) {
+        let folder = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
+        let (size, width, height) = (bgra.len() as i32, width as i32, (bgra.len() / 4 / width) as i32);
+        let mut file = b"BM".to_vec();
+        // A negative height means the first row is the top one.
+        for n in [54 + size, 0, 54, 40, width, -height, 32 << 16 | 1, 0, 0, 0, 0, 0, 0] {
+            file.extend(n.to_le_bytes());
+        }
+        file.extend(bgra);
+        std::fs::write(format!("{folder}/{name}.bmp"), file).unwrap();
+    }
+
     fn write<T: Copy>(&self, buffer: &ID3D11Buffer, data: &[T]) -> Result<()> {
         let mut to = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {

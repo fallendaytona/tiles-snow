@@ -879,6 +879,7 @@ fn summary(s: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gfx::Gfx;
 
     fn panel() -> Panel {
         Panel::new(Settings::default(), Default::default())
@@ -1034,7 +1035,6 @@ mod tests {
     #[test]
     #[ignore = "writes pictures"]
     fn tabs() {
-        let out = std::env::var("SNOW_PICTURES").expect("set SNOW_PICTURES to a folder");
         let mut p = panel();
         p.stats = ["120", "0.2%", "46 MB"].map(String::from);
         p.looks[0] = Some(Settings::preset(PRESETS[5].1));
@@ -1048,7 +1048,7 @@ mod tests {
             p.point(x[0] as f32, (x[1] + 2 * ROW) as f32);
             let shoot = |p: &mut Panel, name: String| {
                 let all: Vec<u8> = p.draw().iter().flat_map(|c| (c | 0xFF00_0000).to_le_bytes()).collect();
-                std::fs::write(format!("{out}/{name}_{W}x{}.bgra", art::H), all).unwrap();
+                Gfx::save(&name, W as usize, &all);
             };
             shoot(&mut p, format!("tab{t}"));
             match t {

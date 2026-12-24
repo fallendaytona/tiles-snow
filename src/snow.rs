@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn two_monitors_share_a_window_and_one_can_be_unplugged() {
-        let cfg = Settings { amount: 1500.0, speed: 300.0, ..quiet() };
+        let cfg = Settings { pixels: 1.0, amount: 1500.0, speed: 300.0, ..quiet() };
         let mut w = World::new(&cfg, 7, 1.0);
         // The second one is smaller and stands lower.
         let second = Rect { l: 1200.0, t: 150.0, r: 2000.0, b: 750.0 };
