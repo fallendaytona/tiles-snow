@@ -32,6 +32,8 @@ const CRUST: f32 = 5.0;
 const STIR: f32 = 1.5;
 /// Radius of the lip that snow forms where the cursor shoves it over the end of a window, in px.
 const LIP: f32 = 10.0;
+/// Over this many px at its very end, that round comes down to nothing.
+const NOSE: f32 = 16.0;
 /// Aging is too slow to need every step, so the columns take turns: one in `TURNS` each step.
 pub const TURNS: usize = 15;
 
@@ -388,7 +390,9 @@ impl Pile {
         for (end, out) in [-1.0, 1.0].into_iter().enumerate() {
             for k in 0..n.div_ceil(2) {
                 let i = if end == 0 { k } else { n - 1 - k };
-                let over = self.cols[i].top() - (2.0 * LIP * scale * (k as f32 + 0.5) * cell).sqrt();
+                let x = (k as f32 + 0.5) * cell;
+                // Any face left standing at the very end would look like a little wall.
+                let over = self.cols[i].top() - (2.0 * LIP * scale * x).sqrt() * (x / (NOSE * scale)).min(1.0);
                 if over > 0.0 {
                     let [got, speed] = self.cols[i].take(over);
                     off[end][0] += got * cell;

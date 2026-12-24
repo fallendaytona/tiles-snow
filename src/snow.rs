@@ -18,6 +18,8 @@ const BITS_MAX: usize = 4000;
 const SLABS_MAX: usize = 400;
 /// Fastest that snow leaves a window's end after the cursor shoved it, in px/s.
 const SHOVED: f32 = 90.0;
+/// Each bit of it then stands for this much more snow than usual. All of it as fine powder would look like a hose.
+const SPARSE: f32 = 5.0;
 /// Windows 11 rounds window corners; snow starts a little further in, where the edge is flat.
 pub const INSET: f32 = 4.0;
 
@@ -346,9 +348,9 @@ struct Air {
 
 impl Air {
     /// Sends `vol` square px of snow into the air as powder. `each` picks a place and a speed for every bit.
-    fn puff(&mut self, cfg: &Settings, vol: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
+    fn puff(&mut self, cfg: &Settings, vol: f32, load: f32, from: Origin, mut each: impl FnMut(&mut Rng) -> [[f32; 2]; 2]) {
         // The more powder there is already, the more each bit stands for.
-        let one = pinch(cfg, self.scale) * (1.0 + self.bits.len() as f32 / 800.0);
+        let one = pinch(cfg, self.scale) * load * (1.0 + self.bits.len() as f32 / 800.0);
         let n = (vol / one + self.rng.f()) as usize;
         let room = BITS_MAX - self.bits.len();
         let one = if n > room { vol / room.max(1) as f32 } else { one };
@@ -362,7 +364,7 @@ impl Air {
     fn dust(&mut self, cfg: &Settings, pile: &mut Pile, [left, base]: [f32; 2], cols: Range<usize>, depth: f32, vel: [f32; 2], from: Origin) {
         let (a, wide, high) = (left + cols.start as f32 * pile.cell, cols.len() as f32 * pile.cell, base - pile.top(cols.start));
         let vol = pile.take(cols, depth);
-        self.puff(cfg, vol, from, |rng| [[a + rng.f() * wide, high - rng.f() * 3.0], [vel[0] * rng.range(0.6, 1.1), vel[1] * rng.range(0.5, 1.2)]]);
+        self.puff(cfg, vol, 1.0, from, |rng| [[a + rng.f() * wide, high - rng.f() * 3.0], [vel[0] * rng.range(0.6, 1.1), vel[1] * rng.range(0.5, 1.2)]]);
     }
 
     /// Up to `depth` px of snow come off some columns in whole pieces, moving at `vel`. What is too thin to hold together turns to powder.
@@ -380,7 +382,7 @@ impl Air {
             let pos = [left + a as f32 * pile.cell, base];
             if room == 0 || thick < 2.5 * self.scale {
                 let (vol, n) = (part.iter().map(|c| c[1] - c[0]).sum::<f32>() * pile.cell, part.len() as f32);
-                self.puff(cfg, vol, from, |rng| {
+                self.puff(cfg, vol, 1.0, from, |rng| {
                     let i = rng.f() * n;
                     let c = part[i as usize];
                     [[pos[0] + i * pile.cell, base - lerp(c[0], c[1], rng.f())], [vel[0] + rng.range(-25.0, 25.0), vel[1] * rng.range(0.6, 1.1)]]
@@ -810,7 +812,7 @@ impl World {
             }
             let thrown = pile.plow(&Blade { x: at[0] - left, up, size, vel }, slope, dt);
             let (high, right) = (base - pile.at(at[0] - left), left + pile.len() as f32 * pile.cell);
-            air.puff(cfg, thrown, from, |rng| {
+            air.puff(cfg, thrown, 1.0, from, |rng| {
                 let (x, along) = (rng.range(-0.9, 1.3) * size * vel[0].signum(), rng.range(0.25, 0.95));
                 // Not past the pile's ends: there it would show up in thin air.
                 [[(at[0] + x).clamp(left, right), high - rng.f() * size * 0.5], [vel[0] * along, vel[1].min(0.0) * 0.5 - rng.range(0.05, 0.3) * fast.min(1800.0 * scale)]]
@@ -982,7 +984,7 @@ impl World {
                 s.crumbs += got * cell;
             }
             if s.crumbs > 2.0 * pinch(cfg, scale) {
-                self.air.puff(cfg, take(&mut s.crumbs), s.from, |rng| {
+                self.air.puff(cfg, take(&mut s.crumbs), 1.0, s.from, |rng| {
                     // Half of it comes off the ends.
                     let t = rng.f() * if rng.f() < 0.5 { 1.0 } else { 0.12 };
                     let t = if rng.f() < 0.5 { t } else { 0.999 - t };
@@ -1014,7 +1016,7 @@ impl World {
                         landed += got * cell;
                     }
                 }
-                self.air.puff(cfg, landed * 0.12, s.from, |rng| {
+                self.air.puff(cfg, landed * 0.12, 1.0, s.from, |rng| {
                     let t = rng.range(-1.0, 1.0);
                     let x = mid + t * n as f32 * cell / 2.0;
                     [[x, s.pos[1] - 2.0], [t * rng.range(40.0, 260.0) * scale, -rng.range(40.0, 230.0) * scale]]
@@ -1081,7 +1083,8 @@ impl World {
                 // It leaves from the pile's own end, as thick as the pile is there. Set apart from it, it would seem to come out of nowhere.
                 let (edge, out, last) = if end == 0 { (p.rect.l + INSET, -1.0, 0) } else { (p.rect.r - INSET, 1.0, p.pile.len() - 1) };
                 let high = p.pile.top(last).max(2.0 * scale);
-                self.air.puff(cfg, vol, Origin { skip: p.id, z: p.z, y: p.rect.t }, |rng| {
+                let load = if shoved { SPARSE } else { 1.0 };
+                self.air.puff(cfg, vol, load, Origin { skip: p.id, z: p.z, y: p.rect.t }, |rng| {
                     let at = [edge + out * rng.range(0.0, speed.abs() * dt), p.rect.t - rng.f() * high];
                     [at, [p.vel[0] + speed * rng.range(0.5, 1.0) + out * rng.range(0.0, 25.0) * scale, p.vel[1] * 0.5 + rng.range(0.0, 60.0) * scale]]
                 });
@@ -1527,7 +1530,7 @@ mod tests {
                 run(&mut w, &cfg, &mut wins, 40.0);
                 w.screens[0].flakes.clear();
                 let calm = Settings { snowing: 0.0, ..cfg };
-                let (below, mut wall, mut far, mut gap) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX);
+                let (below, mut wall, mut far, mut gap, mut most) = (w.screens[0].ground.volume(), 0.0f32, 0.0f32, f32::MAX, 0);
                 for k in 0..45 {
                     let hand = |t: f32| [500.0 + (to - 500.0) * ((k as f32 * TICK + t) * speed / (to - 500.0).abs()).min(1.0), 290.0];
                     w.whole(&calm, &mut wins, &|_| true, &hand, Music::default());
@@ -1537,12 +1540,16 @@ mod tests {
                     // How far beyond the pile's own end the nearest of it is
                     let past = |x: f32| if end == 0.0 { 300.0 + INSET - x } else { x - (700.0 - INSET) };
                     gap = w.air.bits.iter().filter(|b| b.from.skip == 1).fold(gap, |gap, b| gap.min(past(b.pos[0])));
+                    most = most.max(w.air.bits.iter().filter(|b| b.from.skip == 1).count());
                 }
+                let face = w.piles[0].pile.at(end);
                 run(&mut w, &calm, &mut wins, 5.0);
                 let fell = w.screens[0].ground.volume() - below;
                 assert!(wall < 7.0, "pixels {pixels}, to {to}: {wall} px of snow stood at the very end");
                 assert!(far < 80.0, "pixels {pixels}, to {to}: snow jumped {far} px away from the window");
                 assert!(gap < 2.0, "pixels {pixels}, to {to}: snow showed up {gap} px away from the pile");
+                assert!(face < 1.0, "pixels {pixels}, to {to}: {face} px was left standing at the very end, like a little wall");
+                assert!(most < 100, "pixels {pixels}, to {to}: {most} bits of snow were coming down at once");
                 assert!(fell > 100.0, "pixels {pixels}, to {to}: only {fell} went over the end");
             }
         }
