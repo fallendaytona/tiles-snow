@@ -52,3 +52,7 @@ Each file in `src` says in its first line what it is for.
 ## License
 
 [MIT](LICENSE). Libraries built into the program: [notices](THIRD-PARTY-NOTICES.md).
+
+## Microsoft Store package
+
+`packaging\make-package.ps1` builds it; the top of the script says what it needs.
