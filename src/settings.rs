@@ -129,7 +129,7 @@ settings! {
     Piles {
         pile_windows, "On Windows", Toggle, 1, "Snow piles up on top of open windows.";
         pile_ground, "At Bottom", Toggle, 1, "Snow piles up at the bottom of the screen.";
-        floor, "Bottom Is", Choice(&[here!("Taskbar", "Above Dock"), "Screen Edge"]), here!(0, 1), here!("Rest on the taskbar, or build from the last row of pixels and cover it.", "Build from the last row of pixels, behind the Dock, or rest on a line above it.");
+        floor, "Bottom Is", Choice(&[here!("Taskbar", "Dock"), "Screen Edge"]), 0, here!("Rest on the taskbar, or build from the last row of pixels and cover it.", "Lie on the Dock and fall past its sides, or only build from the last row of pixels, behind the Dock.");
         build, "Build-up", Slider(0.0, 500.0, 5.0, "%"), 35, "How quickly landed snow adds up.";
         max_window, "Window Depth", Slider(0.0, 200.0, 2.0, " px"), 26, "Deepest pile on a window.";
         max_ground, "Bottom Depth", Slider(0.0, 400.0, 2.0, " px"), 56, "Deepest pile at the bottom of the screen.";

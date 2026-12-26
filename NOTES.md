@@ -19,16 +19,17 @@ Most files are shared. Four have a twin for the Mac in `src/mac`, which `main.rs
 
 ## What is different on the Mac, and why
 
-- The snow lies in front of all windows but behind the Dock and the menu bar (window level 19). "Bottom Is" is therefore Screen Edge from the start, with the pile behind the Dock.
+- The snow lies in front of all windows but behind the Dock and the menu bar (window level 19).
+- The Dock is one of the windows (`dock` in `mac/desktop.rs`), but `solid`: it lies in front of the snow, so every flake that meets it stops there. Snow from beside it may slide under it and stays there (the owner asked for that). The owner wants snow on it and beside it, and wants it to fall at once when the Dock goes. In full screen the Dock only visits, and macOS does not tell when it slides off, so then it holds no snow. A Dock that hides itself on the desktop is left out altogether. Where it is comes from a function Apple does not document (`CoreDockGetRect`); without it, the snow falls past.
 - Many apps are used in full screen on a Mac, so only one that also keeps the display on, such as a video or game, pauses the snow. The others count as maximized.
 - macOS does not say why a window left the screen. If the user went to another space within a second of it, its pile waits; otherwise it falls (`dropped` in `mac/desktop.rs`).
 - Asking for the window list is slow. It is asked for every frame only while a mouse button is down or a window moves, otherwise about 11 times a second.
 - Starting to listen waits until the user has answered macOS's question, so it happens on its own thread.
-- About 90 ms of processor time per second on the owner's Intel Mac (1% of it) and 22 MB, about 70 MB while the menu is open. With the display asleep it was 115 ms and 35 to 75 MB; measure the finished app again with the display on. About 65 of the 90 ms are Metal and macOS handing over 60 pictures a second; an empty picture costs the same.
+- Measured on the owner's Intel Mac with the display on and the menu closed: 107 to 123 ms of processor time per second (about 1.5% of it) and 32 to 35 MB. Moving the mouse over the menu adds about as much again, and memory goes up to about 70 MB. Most of it is Metal and macOS handing over 60 pictures a second; an empty picture costs nearly the same, so only fewer pictures would help much.
 
 ## Mac version: never tested
 
-Nobody has looked at it on a real screen yet: the pictures were checked as the app hands them to the display, because the Mac was locked. Also untested: hearing music (`scripts/mac-app.sh listen`), going to another space and back, videos in full screen, a second monitor, dragging with a real mouse, a real login with Autostart, a Mac with Apple's own processor or a camera notch, Hide on Share.
+The owner has seen it snow and tried the menu. Untested: hearing music (`scripts/mac-app.sh listen`), going to another space and back, videos in full screen, a second monitor, dragging with a real mouse, a real login with Autostart, a Dock at the side or one that hides itself, a Mac with Apple's own processor or a camera notch, Hide on Share.
 
 ## What the owner chose
 

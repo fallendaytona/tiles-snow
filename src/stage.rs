@@ -120,7 +120,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             }
             monitors = desktop::monitors();
             monitors.retain(|m| m.main || !on(cfg.monitors));
-            let floor = |m: &Monitor| if on(cfg.floor) { m.area.b } else { m.work.b };
+            // The Dock of a Mac leaves room beside it, so there it is one of the windows instead.
+            let floor = |m: &Monitor| if on(cfg.floor) || cfg!(target_os = "macos") { m.area.b } else { m.work.b };
             overlays.clear();
             for m in &monitors {
                 overlays.push(gfx.overlay(Rect { b: floor(m), ..m.area }, on(cfg.capture))?);
@@ -328,7 +329,7 @@ mod tests {
     }
 
     fn win(id: isize, l: f32, t: f32, r: f32, b: f32) -> Win {
-        Win { id, rect: Rect { l, t, r, b }, ledge: true, pile: None }
+        Win { id, rect: Rect { l, t, r, b }, ledge: true, solid: false, pile: None }
     }
 
     /// Rust and the shaders each write down how a frame is laid out. If the two drift apart, this picture falls apart.

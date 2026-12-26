@@ -210,7 +210,7 @@ fn inspect(h: HWND) -> Option<(Win, Known)> {
         let zoomed = IsZoomed(h).as_bool();
         let caption = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
         let trim = Rect { l: s.l - o.l, t: s.t - o.t, r: s.r - o.r, b: s.b - o.b };
-        Some((Win { id: h.0 as isize, rect: s, ledge: !zoomed && !popup, pile: None }, Known { trim, zoomed, caption, topmost: has(WS_EX_TOPMOST), popup }))
+        Some((Win { id: h.0 as isize, rect: s, ledge: !zoomed && !popup, solid: false, pile: None }, Known { trim, zoomed, caption, topmost: has(WS_EX_TOPMOST), popup }))
     }
 }
 
@@ -227,7 +227,7 @@ mod tests {
         let see = |maximized: f32, all: &[(Rect, [bool; 4])]| {
             let mut d = Desktop::default();
             for &(rect, [zoomed, caption, topmost, popup]) in all {
-                d.wins.push(Win { id: 1, rect, ledge: true, pile: None });
+                d.wins.push(Win { id: 1, rect, ledge: true, solid: false, pile: None });
                 d.known.push(Known { trim: r(0.0, 0.0, 0.0, 0.0), zoomed, caption, topmost, popup });
             }
             let v = d.view(&m, &Settings { maximized, ..Default::default() });

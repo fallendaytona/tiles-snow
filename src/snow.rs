@@ -53,6 +53,8 @@ pub struct Win {
     pub rect: Rect,
     /// false when the top edge cannot hold snow, as on a maximized window
     pub ledge: bool,
+    /// It lies in front of the snow, so no flake may get past it: the Dock of a Mac.
+    pub solid: bool,
     /// Index into `World::piles`
     pub pile: Option<usize>,
 }
@@ -880,6 +882,7 @@ impl World {
 
         for s in self.screens.iter_mut().filter(|s| !s.hidden) {
             let (r, high) = (s.rect, s.floor - s.rect.t);
+            let solid = s.wins.iter().map(|&k| &wins[k]).find(|w| w.solid);
             if on(cfg.snowing) {
                 // The setting is a density: flakes on a 1920 x 1080 screen.
                 let want = (cfg.amount * r.width() * high / 2_073_600.0 / (scale * scale)) as usize;
@@ -951,8 +954,18 @@ impl World {
                 }
 
                 let (x, y0, y1) = (f.pos[0], f.was[1] + f.foot, f.pos[1] + f.foot);
-                let pick = (f.lane == Lane::FrontSticky).then_some(f.r[5]);
-                let spot = if pick.is_some() || f.lane == Lane::Land { hit(wins, &s.wins, &self.piles, x, [y0, y1], pick, 0) } else { None };
+                let top = |w: &Win| w.rect.t - w.pile.map_or(0.0, |p| self.piles[p].pile.at(x - w.rect.l - INSET));
+                let stop = solid.filter(|w| x >= w.rect.l && x < w.rect.r && y1 >= top(w));
+                let pick = (f.lane == Lane::FrontSticky && stop.is_none()).then_some(f.r[5]);
+                let spot = match stop {
+                    Some(Win { pile: Some(p), .. }) => Some((*p, 1)),
+                    Some(_) => {
+                        f.landed = true;
+                        continue;
+                    }
+                    None if pick.is_some() || f.lane == Lane::Land => hit(wins, &s.wins, &self.piles, x, [y0, y1], pick, 0),
+                    None => None,
+                };
                 // Few flakes reach windows that lie in front of others, so each counts for more there.
                 let build = match spot {
                     Some((_, n)) if pick.is_some() => build * 5.0 * n as f32,
@@ -1252,7 +1265,7 @@ mod tests {
     }
 
     fn win(id: isize, l: f32, t: f32, r: f32, b: f32) -> Win {
-        Win { id, rect: Rect { l, t, r, b }, ledge: true, pile: None }
+        Win { id, rect: Rect { l, t, r, b }, ledge: true, solid: false, pile: None }
     }
 
     /// Runs the world with every window visible on the one screen and the cursor out of the way.
@@ -1279,6 +1292,26 @@ mod tests {
             run(&mut w, &cfg, &mut wins, 900.0);
             assert!(w.piles[0].pile.high <= cfg.max_window + 14.0 * w.piles[0].pile.cell, "window pile grew past its limit");
             assert!(w.screens[0].ground.high <= cfg.max_ground + 14.0 * w.screens[0].ground.cell, "bottom pile grew past its limit");
+        }
+    }
+
+    /// Asked for by the user: snow can slide under the Dock and stays there, but none falls through it.
+    #[test]
+    fn snow_slides_under_what_lies_in_front_of_it_but_never_falls_through() {
+        for pixels in [0.0, 1.0] {
+            for ledge in [true, false] {
+                let cfg = Settings { pixels, amount: 2000.0, speed: 300.0, ..quiet() };
+                let mut w = world(&cfg);
+                let mut dock = [Win { ledge, solid: true, ..win(1, 200.0, 710.0, 1000.0, 760.0) }];
+                run(&mut w, &cfg, &mut dock, 40.0);
+                let deep = |w: &World, from, to| w.screens[0].ground.span(from, to).map(|i| w.screens[0].ground.top(i)).fold(0.0, f32::max);
+                let (middle, edge) = (deep(&w, 500.0, 700.0), deep(&w, 206.0, 210.0));
+                assert!(middle < 0.5 && edge > 2.0, "pixels {pixels}, ledge {ledge}: {middle} fell through, {edge} slid under");
+                assert_eq!(w.piles.iter().any(|p| p.pile.volume() > 500.0), ledge, "pixels {pixels}: snow on it");
+                w.screens[0].ground.pour(600.0, 3000.0, 0.0);
+                run(&mut w, &cfg, &mut dock, 10.0);
+                assert!(deep(&w, 500.0, 700.0) > 5.0, "pixels {pixels}, ledge {ledge}: what lay under it is gone");
+            }
         }
     }
 

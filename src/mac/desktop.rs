@@ -2,15 +2,16 @@
 //! All places are in px of the main monitor, counted from its top left corner.
 
 use crate::settings::Settings;
-use crate::snow::{Rect, Win};
-use crate::stage::MAX_WINS;
+use crate::snow::{Rect, Win, on};
+use crate::stage::{MAX_WINS, SHARED};
 use dispatch2::run_on_main;
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect};
 use objc2_core_graphics::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -110,6 +111,15 @@ struct Known {
     pid: i32,
     /// Always in front of normal windows
     topmost: bool,
+    /// The monitor it is on, if this is the Dock
+    dock: Option<Rect>,
+}
+
+/// In full screen, the Dock only comes when the mouse calls it. macOS does not tell when it slides off again, so snow on it would be left hanging in the air.
+/// shortcut: a window pulled down behind the Dock from the very top of the screen counts as full screen too, ask for the kind of space if that ever matters.
+fn visiting(all: &[(Rect, Known)], scale: f32) -> bool {
+    let fills = |m: Rect| all.iter().any(|(r, k)| !k.topmost && r.meets(&m) && r.t < m.t + 40.0 * scale && r.b >= m.b);
+    all.iter().find_map(|(_, k)| k.dock).is_some_and(fills)
 }
 
 #[derive(Default)]
@@ -140,6 +150,7 @@ impl Desktop {
         self.looked = Some(Instant::now());
         let (old, old_known) = (std::mem::take(&mut self.wins), std::mem::take(&mut self.known));
         let new = list();
+        let visiting = visiting(&new, SCALE.get());
         GONE.with_borrow_mut(|gone| {
             let mut left: Vec<(Win, Known)> = old.into_iter().zip(old_known).collect();
             // First those that stayed, so that what is left over really left.
@@ -150,13 +161,14 @@ impl Desktop {
                 let tab = || left.iter().position(|(w, o)| o.pid == k.pid && w.rect == *rect).map(|i| left.swap_remove(i).0.id);
                 *id = back.inspect(|id| _ = gone.remove(id)).or_else(tab);
             }
-            gone.extend(left.into_iter().map(|(w, k)| (w.id, Gone { wid: k.wid, when: Instant::now(), elsewhere: false })));
+            // Nobody has to find out why the Dock left: its snow falls at once.
+            gone.extend(left.into_iter().filter(|(_, k)| k.dock.is_none()).map(|(w, k)| (w.id, Gone { wid: k.wid, when: Instant::now(), elsewhere: false })));
             for ((rect, k), id) in new.into_iter().zip(ids) {
                 let id = id.unwrap_or_else(|| {
                     self.last += 1;
                     self.last
                 });
-                self.wins.push(Win { id, rect, ledge: true, pile: None });
+                self.wins.push(Win { id, rect, ledge: k.dock.is_none() || !visiting, solid: k.dock.is_some(), pile: None });
                 self.known.push(k);
             }
         });
@@ -222,28 +234,53 @@ fn watching() -> bool {
     }
     let mut all = std::ptr::null_mut();
     unsafe { IOPMCopyAssertionsStatus(&mut all) };
-    let Some(all) = std::ptr::NonNull::new(all).map(|all| unsafe { CFRetained::from_raw(all) }) else { return false };
+    let Some(all) = NonNull::new(all).map(|all| unsafe { CFRetained::from_raw(all) }) else { return false };
     all.get(&CFString::from_static_str("PreventUserIdleDisplaySleep")).and_then(|n| n.as_i32()).unwrap_or(0) > 0
 }
 
-/// Every window the user would call an open window, front to back.
+/// Where the Dock is, if snow is to lie on it. macOS has no official way to ask; without an answer the snow falls past it.
+fn dock() -> Option<CGRect> {
+    if on(SHARED.cfg.lock().unwrap().floor) {
+        return None;
+    }
+    unsafe {
+        let ask = |name: &CStr| NonNull::new(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()));
+        let place: extern "C" fn(&mut CGRect) = std::mem::transmute(ask(c"CoreDockGetRect")?);
+        let hides: extern "C" fn() -> u8 = std::mem::transmute(ask(c"CoreDockGetAutoHideEnabled")?);
+        let mut r = CGRect::ZERO;
+        place(&mut r);
+        // At the bottom of the screen, the first two points are a gap above it.
+        if r.size.width > r.size.height {
+            r.origin.y += 2.0;
+            r.size.height -= 2.0;
+        }
+        (hides() == 0 && r.size.width > 0.0).then_some(r)
+    }
+}
+
+/// Every window the user would call an open window, and the Dock, front to back.
 fn list() -> Vec<(Rect, Known)> {
     let scale = SCALE.get();
     let what = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(all) = facts(CGWindowListCopyWindowInfo(what, 0)) else { return vec![] };
-    let front = CGWindowLevelForKey(CGWindowLevelKey::DockWindowLevelKey) - 1;
+    let front = CGWindowLevelForKey(CGWindowLevelKey::DockWindowLevelKey);
+    let mut dock = dock();
     let one = |d: CFRetained<Facts>| {
         let number = |key: &CFString| d.get(key)?.downcast_ref::<CFNumber>()?.as_f64();
         unsafe {
-            // The snow itself, and all that lies in front of it, such as menus and the Dock
             let level = number(kCGWindowLayer)? as i32;
-            if !(0..front).contains(&level) || number(kCGWindowAlpha)? == 0.0 {
-                return None;
-            }
             let mut r = CGRect::ZERO;
             CGRectMakeWithDictionaryRepresentation(d.get(kCGWindowBounds)?.downcast_ref::<CFDictionary>(), &mut r);
+            let whole = rect(r, scale);
+            if level == front {
+                // The Dock is a see-through window over a whole monitor. In full screen it is not there.
+                r = dock.take_if(|d| rect(r, 1.0).covers(&rect(*d, 1.0)))?;
+            } else if !(0..front - 1).contains(&level) || number(kCGWindowAlpha)? == 0.0 {
+                // The snow itself, and all that lies in front of it, such as menus
+                return None;
+            }
             let big = r.size.width >= 40.0 && r.size.height >= 20.0;
-            big.then_some((rect(r, scale), Known { wid: number(kCGWindowNumber)? as u32, pid: number(kCGWindowOwnerPID)? as i32, topmost: level > 0 }))
+            big.then_some((rect(r, scale), Known { wid: number(kCGWindowNumber)? as u32, pid: number(kCGWindowOwnerPID)? as i32, topmost: level > 0, dock: (level == front).then_some(whole) }))
         }
     };
     all.iter().filter_map(one).collect()
@@ -261,8 +298,8 @@ mod tests {
         let see = |maximized: f32, watching, all: &[(Rect, bool)]| {
             let mut d = Desktop::default();
             for &(rect, topmost) in all {
-                d.wins.push(Win { id: 1, rect, ledge: true, pile: None });
-                d.known.push(Known { wid: 1, pid: 1, topmost });
+                d.wins.push(Win { id: 1, rect, ledge: true, solid: false, pile: None });
+                d.known.push(Known { wid: 1, pid: 1, topmost, dock: None });
             }
             let v = d.look(&m, &Settings { maximized, ..Default::default() }, watching);
             (v.full, v.covered, v.wins.len())
@@ -279,5 +316,13 @@ mod tests {
         assert_eq!(see(0.0, video, &[big, plain]), (false, true, 1), "a maximized window is no video");
         assert_eq!(see(1.0, video, &[plain, big, plain]), (false, false, 1), "full snow over a maximized window");
         assert_eq!(see(0.0, video, &[(m.area, true), plain]), (false, false, 1), "a layer over everything is nothing");
+
+        let visits = |rect| {
+            let known = |topmost, dock| Known { wid: 1, pid: 1, topmost, dock };
+            visiting(&[(r(28.0, 849.0, 1412.0, 900.0), known(true, Some(m.area))), (rect, known(false, None))], 1.0)
+        };
+        assert!(visits(m.area) && visits(m.full), "the Dock visits an app in full screen");
+        assert!(visits(r(0.0, 0.0, 715.0, 900.0)), "or two that share the screen");
+        assert!(!visits(m.work) && !visits(small) && !visits(r(300.0, 200.0, 900.0, 950.0)), "it stays on the desktop, whatever is open there");
     }
 }
