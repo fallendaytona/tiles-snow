@@ -1,6 +1,6 @@
 # Third-party notices
 
-`Tiles Snow.exe` contains code from the following projects, used under the MIT license.
+Tiles Snow contains code from the following projects, used under the MIT license. The `windows` crates are only in the Windows version, those of objc2, libc and bitflags only in the Mac version.
 
 ## windows-rs (the `windows` crates)
 
@@ -34,3 +34,14 @@ SOFTWARE
 
 https://github.com/rust-lang/rust, Copyright (c) The Rust Project Contributors.
 The permission notice above applies to it as well.
+
+## objc2 (the `objc2` crates, `block2` and `dispatch2`)
+
+https://github.com/madsmtm/objc2, Copyright 2026 Mads Marquart.
+The permission notice above applies to it as well.
+
+## libc and bitflags
+
+https://github.com/rust-lang/libc, Copyright (c) The Rust Project Developers.
+https://github.com/bitflags/bitflags, Copyright (c) 2014 The Rust Project Developers.
+The permission notice above applies to them as well.
