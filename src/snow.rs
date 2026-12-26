@@ -691,7 +691,9 @@ impl World {
         for w in wins.iter_mut() {
             // Snow needs a visible gap above the window.
             let room = |s: &Screen| w.rect.l < s.rect.r && w.rect.r > s.rect.l && w.rect.t < s.rect.b && w.rect.t - s.rect.t >= 4.0;
-            let holds = w.ledge && on(cfg.pile_windows) && self.screens.iter().any(room);
+            // On a Mac, the Dock lies where the bottom would be.
+            let wanted = on(if w.solid { cfg.pile_ground } else { cfg.pile_windows });
+            let holds = w.ledge && wanted && self.screens.iter().any(room);
             w.pile = holds.then_some(usize::MAX);
         }
         let mut i = 0;
@@ -1312,6 +1314,18 @@ mod tests {
                 run(&mut w, &cfg, &mut dock, 10.0);
                 assert!(deep(&w, 500.0, 700.0) > 5.0, "pixels {pixels}, ledge {ledge}: what lay under it is gone");
             }
+        }
+    }
+
+    #[test]
+    fn the_dock_goes_with_the_bottom_and_not_with_windows() {
+        for (pile_windows, pile_ground) in [(0.0, 1.0), (1.0, 0.0)] {
+            let cfg = Settings { pile_windows, pile_ground, amount: 2000.0, speed: 300.0, ..quiet() };
+            let mut w = world(&cfg);
+            let mut wins = [Win { solid: true, ..win(1, 28.0, 710.0, 1172.0, 760.0) }, win(2, 300.0, 300.0, 700.0, 600.0)];
+            run(&mut w, &cfg, &mut wins, 20.0);
+            let ids: Vec<_> = w.piles.iter().map(|p| p.id).collect();
+            assert_eq!(ids, [if pile_ground == 1.0 { 1 } else { 2 }], "windows {pile_windows}, bottom {pile_ground}");
         }
     }
 

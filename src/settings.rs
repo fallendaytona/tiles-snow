@@ -259,9 +259,16 @@ pub fn base() -> PathBuf {
 
 /// Up to 1.6.2 the program was called Snow Window. Its folder is taken over, unless the new one is already there.
 pub fn adopt(base: &Path) {
-    let new = base.join("Tiles Snow");
-    if !new.exists() {
-        _ = fs::rename(base.join("Snow Window"), new);
+    let (old, new) = (base.join("Snow Window"), base.join("Tiles Snow"));
+    if new.exists() {
+        return;
+    }
+    for _ in 0..20 {
+        match fs::rename(&old, &new) {
+            // Another program holds a file in it, such as a virus scanner. It rarely takes long.
+            Err(e) if e.kind() != io::ErrorKind::NotFound => thread::sleep(Duration::from_millis(50)),
+            _ => return,
+        }
     }
 }
 
@@ -349,6 +356,22 @@ mod tests {
         fs::write(old.join("slot1.ini"), "older").unwrap();
         adopt(&base);
         assert_eq!(fs::read_to_string(new.join("slot1.ini")).unwrap(), "mine");
+
+        // Out of reach at first: a Mac minds the locked folder, Windows the open file.
+        fs::remove_dir_all(&new).unwrap();
+        let (open, free) = (fs::File::open(old.join("slot1.ini")).unwrap(), fs::metadata(&base).unwrap().permissions());
+        let mut locked = free.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&base, locked).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                drop(open);
+                fs::set_permissions(&base, free).unwrap();
+            });
+            adopt(&base);
+        });
+        assert_eq!(fs::read_to_string(new.join("slot1.ini")).unwrap(), "older");
         _ = fs::remove_dir_all(&base);
     }
 }
