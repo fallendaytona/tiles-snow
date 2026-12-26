@@ -125,7 +125,7 @@ impl Stream {
             let tap: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(&[&*key(kAudioSubTapUIDKey)], &[id.as_ref()]);
             let about: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
                 &[&*key(kAudioAggregateDeviceUIDKey), &*key(kAudioAggregateDeviceNameKey), &*key(kAudioAggregateDeviceIsPrivateKey), &*key(kAudioAggregateDeviceTapListKey)],
-                &[id.as_ref(), ns_string!("Snow Window").as_ref(), NSNumber::new_bool(true).as_ref(), NSArray::from_retained_slice(&[tap]).as_ref()],
+                &[id.as_ref(), ns_string!("Tiles Snow").as_ref(), NSNumber::new_bool(true).as_ref(), NSArray::from_retained_slice(&[tap]).as_ref()],
             );
             // The two kinds of dictionary are the same thing to macOS.
             worked(AudioHardwareCreateAggregateDevice(&*Retained::as_ptr(&about).cast(), NonNull::from(&mut s.device)))?;

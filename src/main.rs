@@ -1,4 +1,4 @@
-//! Snow Window: snow falls over the desktop and piles up on open windows.
+//! Tiles Snow: snow falls over the desktop and piles up on open windows.
 //! This file only lists the parts. Those below the line exist twice: next to this file for Windows, in `mac` for the Mac.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]

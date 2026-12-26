@@ -3,7 +3,7 @@
 use super::desktop;
 use crate::art::{self, H, W};
 use crate::panel::{Act, Key, Panel};
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::stage::{self, SHARED};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -192,6 +192,7 @@ fn used() -> (f64, u64) {
     }
 }
 
+/// From before the app was renamed. It stays, so that autostart and the place of the menu are kept.
 const NAME: &str = "local.snow-window";
 
 /// macOS starts whatever is described in this folder when the user logs in.
@@ -552,7 +553,7 @@ fn icon(mtm: MainThreadMarker, helper: &Helper) -> Retained<NSStatusItem> {
     menu.setDelegate(Some(ProtocolObject::from_ref(helper)));
     let icon = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
     if let Some(button) = icon.button(mtm) {
-        button.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("snowflake"), Some(ns_string!("Snow Window"))).as_deref());
+        button.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("snowflake"), Some(ns_string!("Tiles Snow"))).as_deref());
     }
     icon.setMenu(Some(&menu));
     icon
@@ -561,6 +562,7 @@ fn icon(mtm: MainThreadMarker, helper: &Helper) -> Retained<NSStatusItem> {
 pub fn run() {
     let quiet = std::env::args().any(|a| a == "--quiet");
     let mtm = MainThreadMarker::new().unwrap();
+    settings::adopt(&settings::base());
     let cfg = Settings::load("settings").unwrap_or_default();
     *SHARED.cfg.lock().unwrap() = cfg.clone();
     // New random clumps every time
@@ -595,7 +597,7 @@ pub fn run() {
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Closable;
     let window: Retained<Window> = unsafe { msg_send![Window::alloc(mtm), initWithContentRect: NSRect::ZERO, styleMask: style, backing: NSBackingStoreType::Buffered, defer: true] };
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(ns_string!("Snow Window"));
+    window.setTitle(ns_string!("Tiles Snow"));
     window.setHasShadow(true);
     let book: Retained<Book> = unsafe { msg_send![Book::alloc(mtm), initWithFrame: NSRect::ZERO] };
     book.setWantsLayer(true);

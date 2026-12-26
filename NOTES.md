@@ -1,6 +1,6 @@
-# Snow Window: handover
+# Tiles Snow: handover
 
-Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.6.2, tag `v1.6.2`). The Mac app has every feature and builds, but is young: see "Mac version: never tested". See README.md for building either.
+Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.7.0, tag `v1.7.0`; called Snow Window up to 1.6.2). The Mac app has every feature and builds, but is young: see "Mac version: never tested". See README.md for building either.
 
 ## Two systems, one program
 

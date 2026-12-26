@@ -8,7 +8,10 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Instant, SystemTime};
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
+use windows::core::{PWSTR, h};
 use windows::Win32::{
+    Storage::Packaging::Appx::GetCurrentPackageFullName,
     Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     Foundation::*,
     Graphics::Gdi::*,
@@ -200,7 +203,7 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (to, from) in icon.szTip.iter_mut().zip("Snow Window".encode_utf16()) {
+        for (to, from) in icon.szTip.iter_mut().zip("Tiles Snow".encode_utf16()) {
             *to = from;
         }
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -225,22 +228,57 @@ fn cpu_time() -> u64 {
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 /// Where Task Manager notes which of these entries the user allows
 const ALLOWED: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
-const NAME: PCWSTR = w!("Snow Window");
+const NAME: PCWSTR = w!("Tiles Snow");
+/// The name up to 1.6.2
+const OLD: PCWSTR = w!("Snow Window");
+
+/// Installed from the Store? Such an app may not write the registry entry and has a startup task in its package instead.
+fn packaged() -> bool {
+    let mut len = 0;
+    unsafe { GetCurrentPackageFullName(&mut len, PWSTR::null()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
+/// The startup task named in packaging/AppxManifest.xml
+fn task() -> windows::core::Result<StartupTask> {
+    StartupTask::GetAsync(h!("TilesSnowStartup"))?.get()
+}
 
 /// None without an entry, otherwise whether it is allowed to do its work.
 fn autostart() -> Option<bool> {
+    if packaged() {
+        let state = task().and_then(|t| t.State()).ok()?;
+        return match state {
+            StartupTaskState::Disabled => None,
+            state => Some(state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy),
+        };
+    }
+    entry(NAME)
+}
+
+/// The same for the registry entry of this name
+fn entry(name: PCWSTR) -> Option<bool> {
     let (mut note, mut size) = ([0u8; 64], 64);
     unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_err() {
+        if RegGetValueW(HKEY_CURRENT_USER, RUN, name, RRF_RT_REG_SZ, None, None, None).is_err() {
             return None;
         }
-        _ = RegGetValueW(HKEY_CURRENT_USER, ALLOWED, NAME, RRF_RT_REG_BINARY, None, Some(note.as_mut_ptr().cast()), Some(&mut size));
+        _ = RegGetValueW(HKEY_CURRENT_USER, ALLOWED, name, RRF_RT_REG_BINARY, None, Some(note.as_mut_ptr().cast()), Some(&mut size));
     }
     // Without a note it is allowed. An odd number at the start of the note means it is not.
     Some(note[0] & 1 == 0)
 }
 
 fn set_autostart(on: bool) -> io::Result<()> {
+    if packaged() {
+        let task = task()?;
+        if !on {
+            task.Disable()?;
+        } else if task.RequestEnableAsync()?.get()? != StartupTaskState::Enabled {
+            // Switched off in Task Manager, only the user can switch it on again, over there.
+            return Err(io::Error::other("see Startup apps in Task Manager"));
+        }
+        return Ok(());
+    }
     let done = if on {
         let line: Vec<u16> = format!("\"{}\" --quiet\0", std::env::current_exe()?.display()).encode_utf16().collect();
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(line.as_ptr().cast()), size_of_val(&line[..]) as u32) }
@@ -610,6 +648,14 @@ pub fn run() -> Result<()> {
         }
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        // Not as a Store app: Windows would move the folder into storage that is deleted on uninstall.
+        if !packaged() && let Some(base) = std::env::var_os("APPDATA") {
+            settings::adopt(base.as_ref());
+        }
+        if !packaged() && let Some(allowed) = entry(OLD) && (!allowed || set_autostart(true).is_ok()) {
+            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, OLD);
+            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, ALLOWED, OLD);
+        }
         let cfg = Settings::load("settings").unwrap_or_default();
         *SHARED.cfg.lock().unwrap() = cfg.clone();
         // New random clumps every time
@@ -632,7 +678,7 @@ pub fn run() -> Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Snow Window"), WS_OVERLAPPEDWINDOW, 0, 0, W, H, None, None, me, None)?;
+        let h = CreateWindowExW(WS_EX_APPWINDOW, CLASS, w!("Tiles Snow"), WS_OVERLAPPEDWINDOW, 0, 0, W, H, None, None, me, None)?;
         let new = App { hwnd: h, saved: cfg.clone(), panel: Panel::open(cfg), zoom: 1.0, resized: Vec::new(), due: false, placed: false, wheel: 0.0, icon: class.hIconSm, seen: (Instant::now(), 0, 0) };
         new.tray(NIM_ADD);
         APP.set(Some(new));
@@ -658,4 +704,13 @@ pub fn run() -> Result<()> {
         _ = snow.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Started from a folder, the program must keep using the registry entry.
+    #[test]
+    fn the_plain_program_is_not_a_store_app() {
+        assert!(!super::packaged());
+    }
 }

@@ -1,14 +1,18 @@
 [package]
-name = "snow-window"
-version = "1.6.2"
+name = "tiles-snow"
+version = "1.7.0"
 edition = "2024"
 description = "Snow that falls over the desktop and piles up on windows"
+license = "MIT"
 
 # 0.58 is the newest release that builds with the plain GNU toolchain; later ones also need an assembler.
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
+    "ApplicationModel",
+    "Foundation",
     "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",

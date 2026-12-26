@@ -260,8 +260,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "snow-window"
-version = "1.6.2"
+name = "syn"
+version = "2.0.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "tiles-snow"
+version = "1.7.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -278,17 +289,6 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "windows",
-]
-
-[[package]]
-name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
 ]
 
 [[package]]

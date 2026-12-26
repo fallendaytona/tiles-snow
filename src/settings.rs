@@ -1,6 +1,6 @@
 //! One table describes every setting. The struct, the save file, the presets and the menu rows all come from it.
 
-use std::{env, fs, io, io::Write, path::PathBuf, thread, time::Duration};
+use std::{env, fs, io, io::Write, path::{Path, PathBuf}, thread, time::Duration};
 
 /// Picks what fits the system the app is built for.
 macro_rules! here {
@@ -241,15 +241,28 @@ impl Settings {
 
 /// Where a file of this app lies
 pub fn path(name: &str) -> PathBuf {
+    base().join("Tiles Snow").join(name).with_extension("ini")
+}
+
+/// Where this system keeps the folders of apps
+pub fn base() -> PathBuf {
     let base = if cfg!(test) {
         // Tests must never touch the user's own files.
-        Some(env::temp_dir().join("snow-window-test"))
+        Some(env::temp_dir().join("tiles-snow-test"))
     } else if cfg!(target_os = "macos") {
         env::home_dir().map(|h| h.join("Library/Application Support"))
     } else {
         env::var_os("APPDATA").map(PathBuf::from)
     };
-    base.unwrap_or_else(env::temp_dir).join("Snow Window").join(name).with_extension("ini")
+    base.unwrap_or_else(env::temp_dir)
+}
+
+/// Up to 1.6.2 the program was called Snow Window. Its folder is taken over, unless the new one is already there.
+pub fn adopt(base: &Path) {
+    let new = base.join("Tiles Snow");
+    if !new.exists() {
+        _ = fs::rename(base.join("Snow Window"), new);
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +334,21 @@ mod tests {
         let mut s = Settings { fps: 2.0, capture: 1.0, ..Default::default() };
         s.adopt(&Settings::preset(PRESETS[4].1));
         assert_eq!((s.fps, s.capture, s.pixels), (2.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn the_folder_of_the_old_name_is_taken_over_once() {
+        let base = env::temp_dir().join("tiles-snow-adopt-test");
+        _ = fs::remove_dir_all(&base);
+        let (old, new) = (base.join("Snow Window"), base.join("Tiles Snow"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("slot1.ini"), "mine").unwrap();
+        adopt(&base);
+        assert_eq!(fs::read_to_string(new.join("slot1.ini")).unwrap(), "mine");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("slot1.ini"), "older").unwrap();
+        adopt(&base);
+        assert_eq!(fs::read_to_string(new.join("slot1.ini")).unwrap(), "mine");
+        _ = fs::remove_dir_all(&base);
     }
 }

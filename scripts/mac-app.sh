@@ -1,13 +1,13 @@
 #!/bin/sh
-# Builds target/Snow Window.app.
+# Builds target/Tiles Snow.app.
 #   scripts/mac-app.sh          the app
 #   scripts/mac-app.sh listen   an app that only checks whether music is heard, and prints the result. It plays nothing you can hear,
 #                               but macOS asks for permission to listen.
 set -e
 cd "$(dirname "$0")/.."
-name="Snow Window" id=local.snow-window run=target/release/snow-window
+name="Tiles Snow" id=local.snow-window run=target/release/tiles-snow
 if [ "$1" = listen ]; then
-	name="Snow Window Test" id=local.snow-window.test
+	name="Tiles Snow Test" id=local.snow-window.test
 	run=$(cargo test --no-run 2>&1 | sed -n 's/.*unittests.*(\(.*\))$/\1/p')
 else
 	cargo build --release
@@ -15,7 +15,7 @@ fi
 app="target/$name.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$run" "$app/Contents/MacOS/snow-window"
+cp "$run" "$app/Contents/MacOS/tiles-snow"
 cat > "$app/Contents/Info.plist" <<END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -23,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<END
 <dict>
 	<key>CFBundleName</key><string>$name</string>
 	<key>CFBundleIdentifier</key><string>$id</string>
-	<key>CFBundleExecutable</key><string>snow-window</string>
+	<key>CFBundleExecutable</key><string>tiles-snow</string>
 	<key>CFBundleIconFile</key><string>icon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)</string>
