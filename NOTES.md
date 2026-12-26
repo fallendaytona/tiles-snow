@@ -43,7 +43,7 @@ The owner has seen it snow and tried the menu. Untested: hearing music (`scripts
 
 ## Windows version: never tested
 
-The code after 1.6.2 on a PC: the Mac version moved code between `main.rs`, `app.rs`, `stage.rs`, `gfx.rs`, `desktop.rs`, `audio.rs` and `beat.rs`. It compiles, but `cargo test` and `scripts\desktop-test.ps1` have to run on Windows before the next release. Also: a real second monitor, a real change of display scaling, a monitor above 240 Hz, an auto-hiding taskbar, wind from real songs, sweeping snow with a real mouse, a non-English Windows. All monitors share the main monitor's scaling.
+Checked on a PC on 2026-12-26 at `e47a803`, after the Mac version moved code around: `cargo test` 59 passed, `scripts\desktop-test.ps1` 48 of 49, where the lost tray icon check failed once and then passed three times (it has done that before). Never tested: a real second monitor, a real change of display scaling, a monitor above 240 Hz, an auto-hiding taskbar, wind from real songs, sweeping snow with a real mouse, a non-English Windows. All monitors share the main monitor's scaling.
 
 ## Git
 
