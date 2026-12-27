@@ -3,6 +3,14 @@
 Snow that falls over the desktop of Windows or macOS and piles up on open windows and at the bottom of the screen.
 One small program, nothing to install: start `Tiles Snow.exe`, or `Tiles Snow.app` on a Mac, and its menu opens. After that, the menu opens from the icon next to the clock. It resizes and maximizes like any window.
 
+![8-bit snow piling up on open windows](screenshots/8bit.png)
+
+![The menu](screenshots/menu.png)
+
+| 24-bit | Smooth |
+|---|---|
+| ![24-bit snow](screenshots/24bit.png) | ![Smooth snow](screenshots/smooth.png) |
+
 ## Build on Windows
 
 Needs [Rust](https://rustup.rs). It was made with Rust 1.100 and the GNU toolchain (`rustup default stable-x86_64-pc-windows-gnu`), which works without Visual Studio.
