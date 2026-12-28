@@ -269,7 +269,7 @@ const CODES: [&str; 5] = ["en", "ru", "de", "fr", "es"];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::art::{GLYPHS, slot};
+    use crate::art::slot;
     use crate::settings::{DEFS, Kind, PRESETS};
 
     #[test]
@@ -295,7 +295,7 @@ mod tests {
         for row in TABLE {
             assert!(row.iter().all(|t| !t.is_empty()), "{} has an empty translation", row[0]);
             for t in &row[1..] {
-                assert!(t.chars().all(|c| slot(c).is_some_and(|i| i < GLYPHS)), "no glyph for a letter of {t}");
+                assert!(t.chars().all(|c| slot(c).is_some()), "no glyph for a letter of {t}");
             }
         }
     }

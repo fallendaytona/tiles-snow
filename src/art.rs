@@ -36,9 +36,8 @@ pub struct Font(Vec<Glyph>);
 
 /// The characters a font has pictures for, in the order of its glyphs: ASCII, Latin-1 (accents) and Cyrillic.
 const RANGES: [(u32, u32); 3] = [(0x20, 0x7E), (0xA0, 0xFF), (0x400, 0x45F)];
-pub const GLYPHS: usize = 95 + 96 + 96;
 
-/// Where a character's picture is among `GLYPHS`, or nothing when the menu cannot draw it.
+/// Where a character's picture is in the font, or nothing when the menu cannot draw it.
 pub fn slot(c: char) -> Option<usize> {
     let c = c as u32;
     let mut base = 0;
