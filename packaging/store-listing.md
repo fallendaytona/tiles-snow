@@ -17,9 +17,17 @@ Snow falls over everything on your screen and settles on the tops of your open w
 - Let the wind move to the music you are playing.
 - Smooth, 8-bit or 24-bit snow, with gusts and melting.
 - Presets and your own saved looks.
+- Menu in English, Russian, German, French and Spanish.
 - Stays out of the way: clicks go through the snow, and it can pause while a game or video fills the screen.
 
 After the first start, open the menu from the snowy icon next to the clock.
+
+**What's new in 1.8.0** (one per line in the form)
+
+- The menu speaks English, Russian, German, French and Spanish. Choose the language on the System page.
+- Colors take a hex code: type it in the color's field, or paste it with Ctrl+V.
+
+**Languages:** English, Russian, German, French, Spanish. Only the English listing text is written so far; the other languages in the package show it in English until their own listing text is added.
 
 **Features** (one per line in the form)
 
