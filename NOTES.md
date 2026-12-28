@@ -1,6 +1,6 @@
 # Tiles Snow: handover
 
-Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.7.1, tag `v1.7.1`; called Snow Window up to 1.6.2). The Mac app has every feature and builds, but is young: see "Mac version: never tested". See README.md for building either.
+Snow falls over the desktop and piles up on open windows and at the bottom of the screen. The Windows app is finished (1.8.0, not tagged yet; 1.7.1 is tag `v1.7.1`; called Snow Window up to 1.6.2). The Mac app has every feature and builds, but is young: see "Mac version: never tested". See README.md for building either.
 
 ## Two systems, one program
 
@@ -30,6 +30,10 @@ Most files are shared. Four have a twin for the Mac in `src/mac`, which `main.rs
 ## Mac version: never tested
 
 The owner has seen it snow and tried the menu. Untested: hearing music (`scripts/mac-app.sh listen`), going to another space and back, videos in full screen, a second monitor, dragging with a real mouse, a real login with Autostart, a Dock at the side or one that hides itself, a Mac with Apple's own processor or a camera notch, Hide on Share.
+
+## Languages
+
+Five: English, Русский, Deutsch, Français, Español (`src/lang.rs`). The English text stays in the code; `tr(lang, english)` looks up the word in `TABLE`, and a word with no row stays English. The chosen language is in `language.ini`, apart from the settings, so presets and saved looks never change it. Glyphs come from `art::letters()` (ASCII, Latin-1 and Cyrillic); a letter outside those has no picture and shows as `?`. `every_language_fits_the_menu` checks each word against its place. Chinese and Japanese need a font with those glyphs, which this menu does not have. The Mac side is not compiled on the Windows PC: check the Mac menu in Russian, since Palatino may lack Cyrillic.
 
 ## What the owner chose
 

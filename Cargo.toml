@@ -1,6 +1,6 @@
 [package]
 name = "tiles-snow"
-version = "1.7.1"
+version = "1.8.0"
 edition = "2024"
 description = "Snow that falls over the desktop and piles up on windows"
 license = "MIT"
