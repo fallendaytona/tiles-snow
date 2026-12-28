@@ -15,7 +15,7 @@ impl Font {
         let name = if bold { "Palatino-Bold" } else if italic { "Palatino-Italic" } else { "Palatino-Roman" };
         let font = unsafe { CTFont::with_name(&CFString::from_str(name), size as f64, null()) };
         let gray = CGColorSpace::new_device_gray();
-        let glyphs = (' '..='~').map(|c| {
+        let glyphs = crate::art::letters().map(|c| {
             let mut px = [0u8; SIDE * SIDE];
             let (mut letter, mut id, mut wide) = (c as u16, 0, CGSize::ZERO);
             let mut at = CGPoint::new(START[0] as f64, START[1] as f64);

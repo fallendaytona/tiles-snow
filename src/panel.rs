@@ -2,6 +2,7 @@
 //! It only draws into memory, so tests can press every button.
 
 use crate::art::{self, Canvas, Font, GOLD, ICE, INK, NIGHT, PAPER, RUBRIC, RUBY, SEPIA, STONE, Shape, H, W, page_box};
+use crate::lang::{self, NAMES, tr};
 use crate::settings::{DEFS, Kind, PRESETS, Page, Settings, here, index, path};
 use crate::sprites::{Rng, lerp};
 use std::{
@@ -55,6 +56,8 @@ pub enum Item {
     NewShapes,
     Autostart,
     Show,
+    /// Cycles through the languages of the menu
+    Language,
     Clear,
     Reset,
     Quit,
@@ -105,6 +108,8 @@ pub struct Panel {
     pub cfg: Settings,
     pub shown: bool,
     pub autostart: bool,
+    /// Index into `lang::NAMES`
+    lang: usize,
     /// Frames per second, processor and memory use
     pub stats: [String; 3],
     tab: usize,
@@ -148,6 +153,7 @@ impl Panel {
             cfg,
             shown: true,
             autostart: false,
+            lang: lang::load(),
             stats: Default::default(),
             tab: 0,
             focus: None,
@@ -166,7 +172,8 @@ impl Panel {
     }
 
     /// Tells the user in the help area what went wrong. The system words it in the user's language, but the menu can only write English letters.
-    pub fn fail(&mut self, what: &str, e: io::Error) {
+    pub fn fail(&mut self, what: &'static str, e: io::Error) {
+        let what = tr(self.lang, what);
         let why = e.to_string();
         let code = e.raw_os_error().map_or(String::new(), |n| format!(" ({} error {n})", here!("Windows", "macOS")));
         self.note = Some(if why.is_ascii() { format!("{what}: {why}") } else { format!("{what}: {}{code}", e.kind()) });
@@ -224,16 +231,17 @@ impl Panel {
                 }
                 for i in 0..SLOTS {
                     let y = TOP + 200 + i as i32 * 27;
-                    add(Load(i), right - 252, y, 76, 21);
-                    add(Save(i), right - 164, y, 76, 21);
-                    add(Delete(i), right - 76, y, 76, 21);
+                    add(Load(i), right - 316, y, 100, 21);
+                    add(Save(i), right - 208, y, 100, 21);
+                    add(Delete(i), right - 100, y, 100, 21);
                 }
             }
             8 => {
                 add(Autostart, x, y, wide, ROW);
                 add(Show, x, y + ROW, wide, ROW);
+                add(Language, x, y + 2 * ROW, wide, ROW);
                 for (i, item) in [Clear, Reset, Quit].into_iter().enumerate() {
-                    add(item, left - 6, TOP + 84 + i as i32 * 48, 170, 34);
+                    add(item, left - 6, TOP + 114 + i as i32 * 48, 170, 34);
                 }
             }
             t => {
@@ -447,7 +455,7 @@ impl Panel {
             Save(i) => {
                 if self.looks[i].is_none() || self.sure(item) {
                     match self.cfg.save(&slot(i)) {
-                        Ok(()) => self.note = Some(format!("Saved in slot {}.", i + 1)),
+                        Ok(()) => self.note = Some(tr(self.lang, "Saved in slot {}.").replacen("{}", &(i + 1).to_string(), 1)),
                         Err(e) => self.fail("Could not save this look", e),
                     }
                     self.looks[i] = Settings::load(&slot(i));
@@ -455,7 +463,7 @@ impl Panel {
             }
             Delete(i) if self.enabled(item) && self.sure(item) => {
                 match std::fs::remove_file(path(&slot(i))) {
-                    Ok(()) => self.note = Some(format!("Slot {} is empty again.", i + 1)),
+                    Ok(()) => self.note = Some(tr(self.lang, "Slot {} is empty again.").replacen("{}", &(i + 1).to_string(), 1)),
                     Err(e) => self.fail("Could not delete this look", e),
                 }
                 self.looks[i] = Settings::load(&slot(i));
@@ -463,6 +471,12 @@ impl Panel {
             NewShapes => return Some(Act::NewShapes),
             Autostart => return Some(Act::Autostart(!self.autostart)),
             Show => self.shown = !self.shown,
+            Language => {
+                self.lang = (self.lang + 1) % NAMES.len();
+                if let Err(e) = lang::save(self.lang) {
+                    self.fail("Could not save the language", e);
+                }
+            }
             Clear => return Some(Act::Clear),
             Reset => {
                 if self.sure(item) {
@@ -562,6 +576,10 @@ impl Panel {
 
     /// What an item does, in a sentence or two.
     fn about(&self, item: Item) -> &'static str {
+        tr(self.lang, self.english(item))
+    }
+
+    fn english(&self, item: Item) -> &'static str {
         match item {
             Tab(i) => TABS[i].2,
             Close => here!("Closes this menu. It keeps snowing; the menu is next to the clock.", "Closes this menu. It keeps snowing; the menu is in the menu bar."),
@@ -581,6 +599,7 @@ impl Panel {
             Clear => "Removes all snow that is lying around.",
             Reset => "Puts every setting back to how it came. Saved looks stay.",
             Quit => "Stops the snow and closes the app.",
+            Language => "Changes the words of this menu. Presets and saved looks keep their own settings.",
         }
     }
 
@@ -615,6 +634,7 @@ impl Panel {
         self.chapters(k);
         // The head of the page: the chapter's picture in a painted square, its name, and what it is about
         let (name, _, about) = TABS[self.tab];
+        let (name, about) = (tr(self.lang, name), tr(self.lang, about));
         let ((left, right), down) = (self.column(), self.down());
         let (at, wide) = (left - 14, right - left + 14);
         k.page.fade(at, 77, 42, 42, &[NIGHT[0], NIGHT[1], NIGHT[3]]);
@@ -634,7 +654,7 @@ impl Panel {
         }
         // And its foot: what the thing under the cursor does
         k.page.rule(at, 477 + down, wide, SEPIA);
-        let help = self.note.as_deref().or(self.hover.or(self.focus).map(|i| self.about(i))).unwrap_or(HELP);
+        let help = self.note.as_deref().or(self.hover.or(self.focus).map(|i| self.about(i))).unwrap_or(tr(self.lang, HELP));
         for (i, line) in wrap(&k.slant, help, wide - 8).iter().take(2).enumerate() {
             k.page.text(&k.slant, at + 8, 498 + down + i as i32 * 19, line, INK);
         }
@@ -667,28 +687,32 @@ impl Panel {
                 Channel(i, shift) => self.channel(k, s, i, shift),
                 Preset(i) => self.card(k, s, i),
                 Load(i) => {
-                    let what = self.looks[i].as_ref().map(summary);
+                    let what = self.looks[i].as_ref().map(|look| summary(self.lang, look));
                     k.page.centered(&k.bold, left + 6, s.y + 17, ["I", "II", "III", "IV", "V"][i], RUBRIC);
-                    k.page.text(if what.is_some() { &k.body } else { &k.slant }, left + 26, s.y + 17, what.as_deref().unwrap_or("Empty"), if what.is_some() { INK } else { SEPIA });
-                    self.button(k, s, "Load");
+                    k.page.text(if what.is_some() { &k.body } else { &k.slant }, left + 26, s.y + 17, what.as_deref().unwrap_or(tr(self.lang, "Empty")), if what.is_some() { INK } else { SEPIA });
+                    self.button(k, s, tr(self.lang, "Load"));
                 }
-                Save(_) => self.button(k, s, "Save"),
-                Delete(_) => self.button(k, s, "Delete"),
-                NewShapes => self.button(k, s, "New Shapes"),
+                Save(_) => self.button(k, s, tr(self.lang, "Save")),
+                Delete(_) => self.button(k, s, tr(self.lang, "Delete")),
+                NewShapes => self.button(k, s, tr(self.lang, "New Shapes")),
                 Autostart | Show => {
                     let (label, on) = if s.item == Show { ("Show Snow", self.shown) } else { ("Autostart", self.autostart) };
-                    self.row(k, s, label, false);
-                    switch(k, self.control().0, s.y + ROW / 2, on);
+                    self.row(k, s, tr(self.lang, label), false);
+                    switch(k, self.control().0, s.y + ROW / 2, on, self.lang);
+                }
+                Language => {
+                    self.row(k, s, tr(self.lang, "Language"), false);
+                    k.page.text(&k.bold, self.control().0, s.y + ROW / 2 + 5, NAMES[self.lang], INK);
                 }
                 Clear | Reset | Quit => {
                     let label = match s.item { Clear => "Clear Piles", Reset => "Reset All", _ => "Quit" };
-                    self.button(k, s, label);
+                    self.button(k, s, tr(self.lang, label));
                     k.page.text(&k.slant, s.x + s.w + 18, s.y + 22, self.about(s.item), SEPIA);
                 }
             }
         }
         if self.tab == 0 {
-            k.page.text(&k.bold, left - 6, TOP + 191, "Your own looks", INK);
+            k.page.text(&k.bold, left - 6, TOP + 191, tr(self.lang, "Your own looks"), INK);
         }
     }
 
@@ -709,7 +733,7 @@ impl Panel {
                 k.page.fill(s.x + 4, y + 1, page[0] - s.x - 4, 1, GOLD[2]);
                 k.page.fill(s.x + 4, y + s.h - 2, page[0] - s.x - 4, 1, GOLD[3]);
                 k.page.icon(&k.icons[i], s.x + 32, mid, None);
-                k.page.text(&k.bold, s.x + 54, mid + 6, TABS[i].0, INK);
+                k.page.text(&k.bold, s.x + 54, mid + 6, tr(self.lang, TABS[i].0), INK);
                 continue;
             }
             let hot = self.hover == Some(s.item);
@@ -717,12 +741,12 @@ impl Panel {
                 k.page.tint([s.x + 6, y + 3, s.w - 12, s.h - 6], 0x6F7DD0, 0.35, 40);
             }
             k.page.icon(&k.icons[i], s.x + 32, mid, Some(&GOLD));
-            k.page.text(&k.bold, s.x + 55, mid + 7, TABS[i].0, NIGHT[4]);
-            k.page.text(&k.bold, s.x + 54, mid + 6, TABS[i].0, GOLD[if hot { 0 } else { 1 }]);
+            k.page.text(&k.bold, s.x + 55, mid + 7, tr(self.lang, TABS[i].0), NIGHT[4]);
+            k.page.text(&k.bold, s.x + 54, mid + 6, tr(self.lang, TABS[i].0), GOLD[if hot { 0 } else { 1 }]);
         }
         for (i, (name, value)) in ["FPS", "CPU", "RAM"].into_iter().zip(&self.stats).enumerate() {
             let y = 474 + down + i as i32 * 22;
-            k.page.text(&k.small, 50, y, name, 0x97A3DC);
+            k.page.text(&k.small, 50, y, tr(self.lang, name), 0x97A3DC);
             k.page.text(&k.small, 176 - k.small.wide(value), y, value, 0xE9E2CF);
             if i < 2 {
                 (50..176).step_by(3).for_each(|x| k.page.set(x, y + 7, 0x4C5796));
@@ -730,7 +754,7 @@ impl Panel {
         }
         let keys = [("Tab", "chapter"), ("^v", "choose"), ("<>", "change"), ("Del", "reset"), ("Esc", "close")];
         let cap = |k: &Ink, key: &str| if key.len() == 2 { 32 } else { k.small.wide(key) + 14 };
-        let all: i32 = keys.iter().map(|(key, what)| cap(k, key) + 7 + k.small.wide(what)).sum::<i32>() + 26 * 4;
+        let all: i32 = keys.iter().map(|(key, what)| cap(k, key) + 7 + k.small.wide(tr(self.lang, what))).sum::<i32>() + 26 * 4;
         let mut x = page[0] + (page[2] - all) / 2;
         for (key, what) in keys {
             let w = cap(k, key);
@@ -748,7 +772,7 @@ impl Panel {
                 }
                 _ => _ = k.page.text(&k.small, x + 7, 571 + down, key, GOLD[1]),
             }
-            x = k.page.text(&k.small, x + w + 7, 571 + down, what, 0x97A3DC) + 26;
+            x = k.page.text(&k.small, x + w + 7, 571 + down, tr(self.lang, what), 0x97A3DC) + 26;
         }
     }
 
@@ -776,7 +800,7 @@ impl Panel {
         let (at, wide) = self.control();
         let after = at + wide + 24;
         let (hot, held) = (self.hover == Some(s.item), self.held == Some(s.item));
-        self.row(k, s, d.label, v != d.default);
+        self.row(k, s, tr(self.lang, d.label), v != d.default);
         match &d.kind {
             Kind::Slider(lo, hi, _, unit) => {
                 let part = |v: f32| (v - lo) / (hi - lo);
@@ -787,17 +811,17 @@ impl Panel {
                     k.page.gem(at + (zero * wide as f32) as i32, mid + 9, 3, 3, &GOLD);
                 }
                 let typing = self.focus == Some(s.item) && !self.typed.is_empty();
-                let value = if typing { format!("{}_", self.typed) } else { format!("{v}{unit}") };
+                let value = if typing { format!("{}_", self.typed) } else { format!("{v}{}", tr(self.lang, *unit)) };
                 k.page.text(&k.bold, after, mid + 5, &value, if typing { RUBRIC } else { INK });
             }
-            Kind::Toggle => switch(k, at, mid, v > 0.5),
+            Kind::Toggle => switch(k, at, mid, v > 0.5, self.lang),
             Kind::Choice(names) => {
                 k.page.tint([at + 14, mid - 11, wide - 28, 23], PAPER[0], 0.8, 30);
                 let point = art::arrow(13);
                 let tones = if hot { &GOLD } else { &[GOLD[1], GOLD[2], GOLD[2], GOLD[3], GOLD[4]] };
                 k.page.metal(&point, at + 4, mid - 6, [true, false], tones);
                 k.page.metal(&point, at + wide - 11, mid - 6, [false; 2], tones);
-                k.page.centered(&k.bold, at + wide / 2, mid + 5, names[v as usize], INK);
+                k.page.centered(&k.bold, at + wide / 2, mid + 5, tr(self.lang, names[v as usize]), INK);
                 for n in 0..names.len() as i32 {
                     let now = n == v as i32;
                     k.page.gem(after + 6 + n * 15, mid, if now { 9 } else { 5 }, if now { 9 } else { 5 }, if now { &ICE } else { &STONE });
@@ -840,9 +864,9 @@ impl Panel {
         slider(k, [x + 14, mid, CHANNEL], [0.0, v, v], &tones, focused || self.hover == Some(s.item) || self.held == Some(s.item));
     }
 
-    fn button(&self, k: &mut Ink, s: &Spot, label: &str) {
+    fn button(&self, k: &mut Ink, s: &Spot, label: &'static str) {
         let (hot, down, asking) = (self.hover == Some(s.item), self.held == Some(s.item), self.asking(s.item));
-        let label = if asking { "Sure?" } else { label };
+        let label = if asking { tr(self.lang, "Sure?") } else { label };
         if !self.enabled(s.item) {
             k.page.frame(s.x + 2, s.y + 2, s.w - 4, s.h - 4, PAPER[3]);
             k.page.centered(&k.bold, s.x + s.w / 2, s.y + s.h / 2 + 5, label, PAPER[4]);
@@ -928,7 +952,7 @@ impl Panel {
         if self.focus == Some(s.item) {
             k.page.frame(s.x - 3, s.y - 3, s.w + 6, s.h + 6, RUBRIC);
         }
-        let name = if asking { "Sure?" } else { PRESETS[i].0 };
+        let name = if asking { tr(self.lang, "Sure?") } else { tr(self.lang, PRESETS[i].0) };
         k.page.centered(&k.bold, s.x + s.w / 2 + 1, s.y + s.h - 7, name, NIGHT[4]);
         k.page.centered(&k.bold, s.x + s.w / 2, s.y + s.h - 8, name, GOLD[if now || hot { 0 } else { 1 }]);
         if now {
@@ -958,7 +982,7 @@ fn slider(k: &mut Ink, [x, mid, w]: [i32; 3], ends: [f32; 3], tones: &[u32; 5], 
 }
 
 /// A stone in a golden setting. It glows and lies to the right when something is on.
-fn switch(k: &mut Ink, x: i32, mid: i32, on: bool) {
+fn switch(k: &mut Ink, x: i32, mid: i32, on: bool, lang: usize) {
     let w = 46;
     for dy in -9..=9i32 {
         // Round ends
@@ -971,7 +995,7 @@ fn switch(k: &mut Ink, x: i32, mid: i32, on: bool) {
         }
     }
     k.page.gem(if on { x + w - 12 } else { x + 11 }, mid, 15, 15, if on { &ICE } else { &STONE });
-    k.page.text(&k.bold, x + w + 14, mid + 5, if on { "On" } else { "Off" }, if on { INK } else { SEPIA });
+    k.page.text(&k.bold, x + w + 14, mid + 5, tr(lang, if on { "On" } else { "Off" }), if on { INK } else { SEPIA });
 }
 
 /// Breaks help text into lines that fit the page.
@@ -987,10 +1011,10 @@ fn wrap(font: &Font, text: &str, wide: i32) -> Vec<String> {
 }
 
 /// Tells saved looks apart without asking the user for names.
-fn summary(s: &Settings) -> String {
+fn summary(lang: usize, s: &Settings) -> String {
     let i = index("style").unwrap();
     let Kind::Choice(names) = &DEFS[i].kind else { unreachable!() };
-    format!("{}{}, {} flakes", ["", "8-bit ", "24-bit "][s.pixels as usize], names[s.style as usize], s.amount)
+    format!("{}{}, {} {}", tr(lang, ["", "8-bit ", "24-bit "][s.pixels as usize]), tr(lang, names[s.style as usize]), s.amount, tr(lang, "flakes"))
 }
 
 #[cfg(test)]
@@ -1248,5 +1272,45 @@ mod tests {
             p.draw();
         }
         println!("{:.2} ms per picture", start.elapsed().as_secs_f64() * 1000.0 / 90.0);
+    }
+
+    /// Every word of every language fits where the menu puts it. Measured with the fonts the menu draws with.
+    #[test]
+    fn every_language_fits_the_menu() {
+        let (body, bold, slant) = (Font::new(17, false, false), Font::new(16, true, false), Font::new(16, false, true));
+        for lang in 0..NAMES.len() {
+            let mut p = panel();
+            p.lang = lang;
+            let name = |w: &'static str| tr(lang, w);
+            for d in DEFS.iter() {
+                assert!(body.wide(name(d.label)) <= 150, "{lang}: the name {} is too wide", name(d.label));
+                assert!(wrap(&slant, name(d.help), 612).len() <= 2, "{lang}: the help of {} takes three lines", d.label);
+                if let Kind::Choice(names) = &d.kind {
+                    names.iter().for_each(|n| assert!(bold.wide(name(n)) <= 200, "{lang}: the choice {} is too wide", name(n)));
+                }
+            }
+            for (chapter, _, about) in TABS {
+                assert!(bold.wide(name(chapter)) <= 120, "{lang}: the chapter {} is too wide", name(chapter));
+                assert!(wrap(&slant, name(about), 612).len() <= 2, "{lang}: the text of chapter {chapter} takes three lines");
+            }
+            for (look, _) in PRESETS {
+                assert!(bold.wide(name(look)) <= 180, "{lang}: the look {} is too wide", name(look));
+            }
+            for word in ["Load", "Save", "Delete"] {
+                assert!(bold.wide(name(word)) <= 94, "{lang}: the button {} is too wide", name(word));
+            }
+            assert!(bold.wide(name("New Shapes")) <= 118, "{lang}: New Shapes is too wide");
+            for word in ["Clear Piles", "Reset All", "Quit", "Show Snow", "Autostart", "Language"] {
+                assert!(bold.wide(name(word)) <= 150 && body.wide(name(word)) <= 150, "{lang}: {} is too wide", name(word));
+            }
+            for item in [Close, Minimize, Maximize, Preset(0), Load(0), Save(0), Delete(0), NewShapes, Autostart, Show, Language, Clear, Reset, Quit] {
+                assert!(wrap(&slant, p.about(item), 612).len() <= 2, "{lang}: the help of {item:?} takes three lines");
+            }
+            // Beside the buttons of the System chapter, one line only
+            for item in [Clear, Reset, Quit] {
+                assert!(slant.wide(p.about(item)) <= 420, "{lang}: the note of {item:?} runs off the page");
+            }
+            assert!(wrap(&slant, name(IDLE), 612).len() <= 2 && wrap(&slant, name(HELP), 612).len() <= 2, "{lang}: the foot takes three lines");
+        }
     }
 }

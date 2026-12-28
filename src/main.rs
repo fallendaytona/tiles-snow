@@ -20,6 +20,7 @@ mod audio;
 mod desktop;
 #[cfg_attr(target_os = "macos", path = "mac/gfx.rs")]
 mod gfx;
+mod lang;
 
 fn main() -> impl std::process::Termination {
     app::run()

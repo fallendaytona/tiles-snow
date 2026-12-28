@@ -34,6 +34,28 @@ pub const PAPER: [u32; 5] = [0xF3E8CF, 0xEADCBC, 0xDCC99F, 0xC4AA78, 0x9A7C4E];
 /// Letters of a font that comes with the system, in plain on-off pixels.
 pub struct Font(Vec<Glyph>);
 
+/// The characters a font has pictures for, in the order of its glyphs: ASCII, Latin-1 (accents) and Cyrillic.
+const RANGES: [(u32, u32); 3] = [(0x20, 0x7E), (0xA0, 0xFF), (0x400, 0x45F)];
+pub const GLYPHS: usize = 95 + 96 + 96;
+
+/// Where a character's picture is among `GLYPHS`, or nothing when the menu cannot draw it.
+pub fn slot(c: char) -> Option<usize> {
+    let c = c as u32;
+    let mut base = 0;
+    for (lo, hi) in RANGES {
+        if (lo..=hi).contains(&c) {
+            return Some(base + (c - lo) as usize);
+        }
+        base += (hi - lo + 1) as usize;
+    }
+    None
+}
+
+/// Every character in the order of `slot`.
+pub fn letters() -> impl Iterator<Item = char> {
+    RANGES.iter().flat_map(|&(lo, hi)| (lo..=hi).filter_map(char::from_u32))
+}
+
 struct Glyph {
     /// Where its picture starts, seen from the start of the letter and the line it stands on
     at: [i32; 2],
@@ -53,7 +75,7 @@ impl Font {
             let old = SelectObject(dc, font);
             let one = FIXED { value: 1, fract: 0 };
             let plain = MAT2 { eM11: one, eM22: one, ..Default::default() };
-            let glyphs = (' '..='~').map(|c| {
+            let glyphs = letters().map(|c| {
                 let (mut m, mut bits, mut next) = (GLYPHMETRICS::default(), [0u8; 1024], 0);
                 _ = GetCharWidth32W(dc, c as u32, c as u32, &mut next);
                 let got = GetGlyphOutlineW(dc, c as u32, GGO_BITMAP, &mut m, bits.len() as u32, Some(bits.as_mut_ptr().cast()), &plain) as usize;
@@ -73,7 +95,7 @@ impl Font {
     }
 
     fn glyph(&self, c: char) -> &Glyph {
-        self.0.get((c as usize).wrapping_sub(32)).unwrap_or(&self.0['?' as usize - 32])
+        slot(c).and_then(|i| self.0.get(i)).unwrap_or(&self.0[slot('?').unwrap_or(0)])
     }
 
     pub fn wide(&self, s: &str) -> i32 {
@@ -749,6 +771,6 @@ mod tests {
         assert!(font.wide("Snow") > 25 && font.wide("Snow") < 60, "{}", font.wide("Snow"));
         assert!(font.glyph('W').rows.len() > 8 && font.glyph(' ').rows.is_empty() && font.glyph(' ').next > 1);
         // Anything outside of plain ASCII shows up as a question mark instead of failing.
-        assert_eq!(font.wide("\u{e4}\u{7}"), 2 * font.wide("?"));
+        assert_eq!(font.wide("\u{4e2d}\u{7}"), 2 * font.wide("?"));
     }
 }
