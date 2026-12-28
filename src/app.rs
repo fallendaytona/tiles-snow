@@ -15,7 +15,7 @@ use windows::Win32::{
     Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, Power::*, ProcessStatus::*, Registry::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, Power::*, ProcessStatus::*, Registry::*, RemoteDesktop::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE, Threading::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 use windows::core::{PCWSTR, Result, w};
@@ -54,6 +54,26 @@ struct App {
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 /// Windows can call `proc` again from inside a call made below. Such a message finds the app busy and gets default handling.
+/// The text on the clipboard, if there is any.
+fn clipboard_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|mem| {
+            let p = GlobalLock(HGLOBAL(mem.0)) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            // Stops at the zero that ends the text, and at a sane length if there is none.
+            let len = (0..1 << 16).take_while(|&i| *p.add(i) != 0).count();
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            _ = GlobalUnlock(HGLOBAL(mem.0));
+            Some(text)
+        });
+        _ = CloseClipboard();
+        text
+    }
+}
+
 fn app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -539,6 +559,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     a.publish();
                 }
             });
+        }
+        WM_KEYDOWN if w.0 as u16 == VK_V.0 && GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+            if let Some(text) = clipboard_text() {
+                app(|a| a.panel.paste(&text));
+                _ = InvalidateRect(h, None, false);
+            }
         }
         WM_KEYDOWN => {
             let far = if shift() { 10.0 } else { 1.0 };

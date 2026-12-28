@@ -290,10 +290,9 @@ impl Panel {
         !matches!(item, Load(i) | Delete(i) if self.looks[i].is_none())
     }
 
-    /// Can the keyboard select it? A color is changed through its three channels.
+    /// Can the keyboard select it?
     fn selectable(&self, item: Item) -> bool {
-        let label = matches!(item, Set(i) if matches!(DEFS[i].kind, Kind::Color));
-        !matches!(item, Tab(_) | Close | Minimize | Maximize) && !label && self.enabled(item)
+        !matches!(item, Tab(_) | Close | Minimize | Maximize) && self.enabled(item)
     }
 
     fn at(&self, x: f32, y: f32) -> Option<Item> {
@@ -487,10 +486,27 @@ impl Panel {
     fn commit(&mut self) {
         let typed = std::mem::take(&mut self.typed);
         let Some(item) = self.focus.filter(|_| !typed.is_empty()) else { return };
-        if let (Channel(i, _), 6, Ok(c)) = (item, typed.len(), u32::from_str_radix(&typed, 16)) {
+        let color = match item {
+            Channel(i, _) | Set(i) if matches!(DEFS[i].kind, Kind::Color) => Some(i),
+            _ => None,
+        };
+        if let (Some(i), 6, Ok(c)) = (color, typed.len(), u32::from_str_radix(&typed, 16)) {
             self.cfg.set(i, c as f32);
         } else if let Ok(v) = typed.parse::<f32>() {
             self.edit(item, |_, lo, hi, _| v.clamp(lo, hi));
+        }
+    }
+
+    /// Text pasted into the menu. A color takes a hex code such as `#1E90FF`; anything else is ignored.
+    pub fn paste(&mut self, text: &str) {
+        let Some(Set(i) | Channel(i, _)) = self.focus else { return };
+        let hex = text.trim().trim_start_matches('#');
+        if !matches!(DEFS[i].kind, Kind::Color) || hex.len() != 6 {
+            return;
+        }
+        if let Ok(c) = u32::from_str_radix(hex, 16) {
+            self.typed.clear();
+            self.cfg.set(i, c as f32);
         }
     }
 
@@ -506,6 +522,11 @@ impl Panel {
         match (key, self.focus) {
             (Key::Escape, _) if !self.typed.is_empty() => self.typed.clear(),
             (Key::Escape, _) => return Some(Act::Close),
+            (Key::Char(c), Some(Set(i))) if matches!(DEFS[i].kind, Kind::Color) => {
+                if self.typed.len() < 6 && c.is_ascii_hexdigit() {
+                    self.typed.push(c.to_ascii_uppercase());
+                }
+            }
             (Key::Char(c), Some(item)) if Self::is_slider(item) => {
                 let hex = matches!(item, Channel(..)) && c.is_ascii_hexdigit();
                 if self.typed.len() < 7 && (hex || c.is_ascii_digit() || c == '.' || c == '-' && self.typed.is_empty()) {
@@ -783,11 +804,15 @@ impl Panel {
                 }
             }
             Kind::Color => {
-                let typing = matches!(self.focus, Some(Channel(at, _)) if at == i) && !self.typed.is_empty();
+                let focused = matches!(self.focus, Some(Set(at) | Channel(at, _)) if at == i);
+                let typing = focused && !self.typed.is_empty();
                 k.page.fill(at + 2, mid - 9, 44, 18, v as u32);
                 k.page.edge(at, mid - 11, 48, 22, &GOLD);
-                let code = if typing { format!("{}_", self.typed) } else { format!("{:06X}", v as u32) };
+                let code = if typing { format!("{}_", self.typed) } else { format!("#{:06X}", v as u32) };
                 k.page.text(&k.bold, at + 62, mid + 5, &code, if typing { RUBRIC } else { INK });
+                if focused {
+                    k.page.frame(at + 56, mid - 11, 92, 22, RUBRIC);
+                }
             }
         }
         if self.idle(i) {
@@ -1003,6 +1028,10 @@ mod tests {
                 if !p.selectable(item) {
                     continue;
                 }
+                // A color's name is for its hex field and its three channels; the test below covers those.
+                if matches!(item, Set(_)) && matches!(DEFS[i].kind, Kind::Color) {
+                    continue;
+                }
                 let before = p.cfg.clone();
                 // The far end of the bar, or the right arrow, or anywhere on a switch
                 let start = p.spots().iter().find(|s| s.item == item).unwrap().x;
@@ -1094,6 +1123,29 @@ mod tests {
         kind(&mut p, "7");
         p.key(Key::Enter);
         assert_eq!(p.cfg.color_a, 0xFF0701 as f32);
+    }
+
+    #[test]
+    fn hex_field_types_and_pastes_colors() {
+        let mut p = panel();
+        p.turn_to(2);
+        click(&mut p, set("color_a"), 10);
+        for c in "ff80zz01".chars() {
+            p.key(Key::Char(c));
+        }
+        p.key(Key::Enter);
+        assert_eq!(p.cfg.color_a, 0xFF8001 as f32, "letters that are no hex are ignored");
+        p.key(Key::Char('1'));
+        p.key(Key::Escape);
+        assert_eq!(p.cfg.color_a, 0xFF8001 as f32, "Escape drops what was typed");
+        p.paste("  #1E90FF\n");
+        assert_eq!(p.cfg.color_a, 0x1E90FF as f32);
+        p.paste("#12345");
+        p.paste("hello world");
+        assert_eq!(p.cfg.color_a, 0x1E90FF as f32, "invalid paste changes nothing");
+        p.turn_to(1);
+        p.paste("#000000");
+        assert_eq!(p.cfg.color_a, 0x1E90FF as f32, "a paste without a color field changes nothing");
     }
 
     #[test]
