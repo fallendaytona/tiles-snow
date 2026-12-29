@@ -85,6 +85,8 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
     let mut dragged = last;
     // What `follow` said just before the last frame was drawn
     let mut followed = None;
+    // A moment after the foreground changed, the snow is raised again: the taskbar comes back above it when Start closes.
+    let mut raise_at: Option<Instant> = None;
     let mut ears: Option<Ears> = None;
     SHARED.layout.store(true, Relaxed);
 
@@ -165,6 +167,15 @@ fn show(world: &mut World, mut cfg: Settings) -> Result<()> {
             }
             if stale {
                 due.fill(true);
+                raise_at = Some(now + Duration::from_millis(500));
+            }
+        }
+        if raise_at.is_some_and(|t| now >= t) {
+            raise_at = None;
+            for (s, o) in world.screens.iter().zip(&overlays) {
+                if !s.hidden {
+                    o.show(true);
+                }
             }
         }
 
